@@ -18,7 +18,7 @@ pub const DEFAULT_SCOPES: [&str; 3] = ["view", "approve", "message"];
 
 /// Comandos que o celular pode chamar, por permissao. Cada um em uma so.
 pub const SCOPE_CMDS: [(&str, &[&str]); 5] = [
-    ("view", &["agents", "list", "read", "last-output", "blocks", "block-output", "why", "queue-ls", "inbox", "inbox-read", "loops", "changes",
+    ("view", &["agents", "approvals", "list", "read", "last-output", "blocks", "block-output", "why", "queue-ls", "inbox", "inbox-read", "loops", "changes",
         "timeline", "usage", "system", "routines", "recent-dirs", "file-get", "push-token"]),
     ("approve", &["approve", "agent-answer"]),
     ("message", &["queue", "queue-rm", "queue-up", "queue-now", "translate"]),

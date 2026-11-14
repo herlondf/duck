@@ -111,7 +111,9 @@ fn pair(srv: &Arc<Server>, c: &crate::secure::Chan, key: &str, v: &Value) -> Res
     if v["kind"] != "mobile" { return Err("pair: kind deve ser mobile".into()); }
     if key == crate::secure::my_key() { return Err("e este mesmo computador".into()); }
     let invite = v["invite"].as_str().unwrap_or("");
-    if !state().invites.take(invite, mb::now()) { return Err("convite invalido, ja usado ou vencido: gere outro QR no Duck".into()); }
+    // Chave ja pareada: `pair` e idempotente (o app reconecta sem convite).
+    let known = mb::by_key(key).is_some();
+    if !known && !state().invites.take(invite, mb::now()) { return Err("convite invalido, ja usado ou vencido: gere outro QR no Duck".into()); }
     let all = mb::list();
     let dev = match all.iter().find(|d| d.key == key) {
         // Mesmo celular de novo (app reinstalado com a mesma chave): mantem as permissoes.
@@ -124,20 +126,20 @@ fn pair(srv: &Arc<Server>, c: &crate::secure::Chan, key: &str, v: &Value) -> Res
     };
     let dev = mb::Device { last_seen: mb::now(), ..dev };
     mb::save(&dev)?;
-    let confirm = c.confirm().replace(' ', "-");
-    proto::log(&format!("celular: {} pareado (numero {confirm})", dev.name));
-    let me = {
+    let confirm = c.confirm();
+    proto::log(&format!("celular: {} {} (numero {confirm})", dev.name, if known { "reconectado" } else { "pareado" }));
+    let me = srv.lock().cfg.peer_name.clone();
+    let mut r = json!({"ok": true, "scopes": dev.scopes, "confirm": confirm, "name": dev.name, "duck": me});
+    if !v["id"].is_null() { r["id"] = v["id"].clone(); }
+    if known { return Ok(r); }
+    {
         let mut m = srv.lock();
         m.inbox.push(json!({"kind": "mobile", "pane": 0, "title": format!("Celular {} conectado", dev.name),
             "body": format!("Número de confirmação: {confirm}. Se não for o mesmo do celular, revogue em Celulares."), "color": "done"}));
-        m.cfg.peer_name.clone()
-    };
+    }
     srv.notify();
     #[cfg(not(test))]
     crate::gui::toast_card(&format!("Celular {} pareado", dev.name), &format!("Número de confirmação: {confirm}\nConfira se é o mesmo que aparece no celular. Se não for, revogue em Celulares."), &[], Some("done"));
-    // Formato do contrato: os campos na raiz da resposta.
-    let mut r = json!({"ok": true, "scopes": dev.scopes, "confirm": confirm, "name": dev.name, "duck": me});
-    if !v["id"].is_null() { r["id"] = v["id"].clone(); }
     Ok(r)
 }
 
@@ -367,6 +369,7 @@ fn call(srv: &Arc<Server>, key: &str, cmd: &str, args: &Value) -> Result<Value, 
         }
     }
     match cmd {
+        "approvals" => { audit_mobile(srv, &a); return Ok(approvals(srv)); }
         "push-token" => {
             let t = a["token"].as_str().map(str::trim).unwrap_or("");
             if t.len() > 4096 || t.chars().any(|c| c.is_whitespace() || c.is_control()) { return Err(("invalid", "token invalido".into())); }
@@ -513,6 +516,7 @@ mod tests {
             assert_eq!(e.0, "not_found", "{cmd}: {}", e.1);
         }
         assert!(approvals(&srv)["approvals"].as_array().unwrap().is_empty());
+        assert_eq!(call(&srv, &key, "approvals", &json!({})).unwrap(), json!({"approvals": []}));
         let aid = srv.lock().approval_seq;
         assert_eq!(call(&srv, &key, "approve", &json!({"id": aid, "ok": true})).unwrap_err().0, "not_found");
         assert!(screen(&srv, priv_id).is_none() && screen(&srv, pub_id).is_some());
@@ -576,7 +580,8 @@ mod tests {
         let r = c.call(&json!({"op": "pair", "kind": "mobile", "name": "Pixel Teste", "invite": p.invite})).unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["scopes"], json!(["view", "approve", "message"]));
-        assert_eq!(r["confirm"], c.confirm().replace(' ', "-"));
+        assert_eq!(r["confirm"], c.confirm());
+        assert!(r["confirm"].as_str().unwrap().split(' ').all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit())));
         let name = r["name"].as_str().unwrap().to_string();
         assert!(name.starts_with("pixelteste"));
         assert_eq!(c.call(&json!({"op": "ping"})).unwrap(), json!({"op": "pong"}));
@@ -592,6 +597,19 @@ mod tests {
         for _ in 0..2 { evs.push(c.recv_json().unwrap()["ev"].as_str().unwrap().to_string()); }
         evs.sort();
         assert_eq!(evs, ["agents", "screen:1"]);
+        // Chave ja pareada: `pair` sem convite responde como o primeiro e segue como sessao.
+        let mut c4 = dial();
+        let r = c4.call(&json!({"id": 9, "op": "pair", "kind": "mobile", "name": "Pixel Teste"})).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["id"], 9);
+        assert_eq!(r["name"], name);
+        assert_eq!(r["scopes"], json!(["view", "approve", "message"]));
+        assert_eq!(r["confirm"], c4.confirm());
+        assert!(r["duck"].is_string());
+        assert_eq!(c4.call(&json!({"op": "ping"})).unwrap(), json!({"op": "pong"}));
+        let r = c4.call(&json!({"id": 10, "op": "call", "cmd": "approvals", "args": {}})).unwrap();
+        assert_eq!(r["data"], json!({"approvals": []}), "{r}");
+        drop(c4);
         // O mesmo convite nao serve de novo (outra chave).
         let kp2 = snow::Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().unwrap()).generate_keypair().unwrap();
         let mut c2 = crate::secure::Chan::connect_with(std::net::TcpStream::connect(addr).unwrap(), &kp2.private).unwrap();

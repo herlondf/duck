@@ -39,17 +39,23 @@ cada comando, com exemplo. No Duck: `src/server/mobile.rs` (sessão, push),
     senha. Para discar pelo relay o app usa a chave inteira (`key`).
 - O app conecta, faz o handshake e manda
   `{"op":"pair","kind":"mobile","name":"<aparelho>","invite":"..."}` (pode ter `id`).
-- O Duck aceita e responde `{"ok":true,"scopes":[...],"confirm":"123-456-789"}`.
+- O Duck aceita e responde `{"ok":true,"scopes":[...],"confirm":"123 456 789"}`.
   O `confirm` sai do hash do handshake, como em `secure.rs`. O app mostra o
-  número e o Duck mostra um aviso com o mesmo número.
+  número e o Duck mostra um aviso com o mesmo número. Formato: 9 dígitos em
+  três grupos separados por espaço (`123 456 789`), igual na janela, na CLI
+  e na resposta do `pair`.
   - A resposta traz também `"name"` (o nome que o Duck deu ao aparelho: o
     pedido limpo, minúsculo, e `-2`, `-3`... se já existe) e `"duck"` (o nome
     do computador). Exemplo:
-    `{"ok":true,"scopes":["view","approve","message"],"confirm":"482-019-377","name":"pixel8","duck":"hd-fedora"}`.
+    `{"ok":true,"scopes":["view","approve","message"],"confirm":"482 019 377","name":"pixel8","duck":"hd-fedora"}`.
   - Convite errado, usado ou vencido:
     `{"ok":false,"error":{"code":"forbidden","message":"convite invalido, ja usado ou vencido: gere outro QR no Duck"}}`, e fecha.
   - **A mesma conexão continua como sessão** (seção 3): não precisa reconectar.
   - O mesmo celular (mesma chave) pareando de novo mantém nome e permissões.
+  - **`pair` é idempotente**: com a chave já pareada, `pair` como primeira
+    mensagem não precisa de convite (o `invite` é ignorado) e responde igual
+    ao primeiro pareamento (`scopes`, `name`, `duck`, `confirm`); a conexão
+    segue como sessão. Não gera aviso novo no Duck.
 - Permissões iniciais: `view`, `approve`, `message`. As outras se ligam no
   painel Celulares do Duck (ou `duck mobile scopes <nome> +control -keyboard`).
 - No painel, cada celular aparece com nome, última conexão, permissões
@@ -101,7 +107,7 @@ sai com os segredos mascarados.
 
 | Permissão | Comandos |
 |---|---|
-| `view` | `agents` (todos os workspaces, com computador, conta, estado, passo, contexto, fila), `list`, `read` (tela + histórico recente), `last-output`, `blocks`, `block-output`, `why`, `queue-ls`, `inbox`, `inbox-read`, `loops`, `changes` (arquivos mexidos + diff), ★`timeline` (linha do tempo da sessão do agente), ★`usage` (uso do Claude por conta), ★`system` (CPU, RAM, versão), ★`routines` (lista + último resultado), ★`recent-dirs` (pastas recentes/zoxide), ★`file-get` (baixar arquivo de um pane, até 20 MB) |
+| `view` | ★`approvals` (pedidos pendentes, mesmo item do evento `approvals`), `agents` (todos os workspaces, com computador, conta, estado, passo, contexto, fila), `list`, `read` (tela + histórico recente), `last-output`, `blocks`, `block-output`, `why`, `queue-ls`, `inbox`, `inbox-read`, `loops`, `changes` (arquivos mexidos + diff), ★`timeline` (linha do tempo da sessão do agente), ★`usage` (uso do Claude por conta), ★`system` (CPU, RAM, versão), ★`routines` (lista + último resultado), ★`recent-dirs` (pastas recentes/zoxide), ★`file-get` (baixar arquivo de um pane, até 20 MB) |
 | `approve` | `approve` (pedidos do Duck), ★`agent-answer` `{pane, yes}` (só com o agente em `blocked`: manda `1` ou Esc) |
 | `message` | `queue`, `queue-rm`, `queue-up`, `queue-now`, ★`translate` `{text, pane}` (o motor do Tradutor, pela CLI do agente do pane) |
 | `control` | `spawn` (agente numa pasta, com tarefa inicial, worktree opcional), ★`interrupt` `{pane, key: "esc"\|"ctrl-c"}`, ★`resume` (sessões do Claude para retomar), `loop-start`, `loop-stop`, ★`routine-run`, ★`file-put` (arquivo/foto na pasta do pane, até 20 MB, nome saneado), `close` |
@@ -329,6 +335,9 @@ primeiro, `limit?=30`); com `{session, workspace?}`, abre uma aba com
 ```
 
 `push-token` `{token}` (`view`) → `{"push": true}` (`false` com token vazio).
+
+`approvals` (`view`) → `{"approvals":[{"id","kind","text","pane"}]}`: os pedidos
+pendentes, no mesmo formato do evento `approvals` (sem os de pane privado).
 
 ### Comandos do dono (janela e CLI, nunca do celular nem de um pane)
 
