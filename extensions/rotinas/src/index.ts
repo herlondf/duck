@@ -315,9 +315,9 @@ function usage5h(profile: string): { pct: number; resets: number } | null {
 }
 
 const tops = new Map<string, string>();
-/** Raiz do repositorio git da pasta, em minusculas ("" fora de repositorio ou caminho do WSL). */
+/** Raiz do repositorio git da pasta, em minusculas ("" fora de repositorio ou, no Windows, caminho do WSL). */
 function repoRoot(dir: string): string {
-  if (!dir || dir.startsWith("/")) return "";
+  if (!dir || (process.platform === "win32" && dir.startsWith("/"))) return "";
   const k = dir.toLowerCase();
   if (!tops.has(k)) {
     let top = "";

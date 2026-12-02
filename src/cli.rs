@@ -658,6 +658,12 @@ fn to_wsl_path(p: &str) -> String {
     match p.split_once(":/") { Some((d, rest)) if d.len() == 1 => format!("/mnt/{}/{rest}", d.to_lowercase()), _ => p }
 }
 
+/// A linha digitada no pane do `duck run`: o comando e um marcador com o exit code. Sintaxe POSIX num dominio
+/// (WSL) e fora do Windows, onde o shell padrao e o bash; PowerShell so no Windows sem dominio.
+fn linha_run(cmd: &str, marker: &str, dominio: bool) -> String {
+    if dominio || !cfg!(windows) { format!("{cmd}; echo \"{marker} $?\"") } else { format!("{cmd}; Write-Host \"{marker} $LASTEXITCODE\"") }
+}
+
 /// `duck run --cmd "..." [--timeout 600] [--domain X] [--cwd D]`: roda um
 /// comando num pane sem janela (CI, scripts), espera acabar e imprime a saida.
 pub fn run_headless(args: &[String]) -> i32 {
@@ -667,8 +673,7 @@ pub fn run_headless(args: &[String]) -> i32 {
     let marker = format!("__DUCK_FIM_{}__", crate::proto::random_hex(4));
     // O shell fica vivo depois do comando (para ler a saida) e imprime um
     // marcador com o exit code no fim.
-    let wsl = a["domain"].as_str().is_some();
-    let line = if wsl { format!("{cmd}; echo \"{marker} $?\"") } else { format!("{cmd}; Write-Host \"{marker} $LASTEXITCODE\"") };
+    let line = linha_run(&cmd, &marker, a["domain"].as_str().is_some());
     let mut req = json!({"cmd": "spawn", "where": "tab", "workspace": "headless", "focus": false});
     for k in ["domain", "cwd"] { if let Some(v) = a.get(k) { req[k] = v.clone(); } }
     let mut c = match Conn::connect_or_spawn() { Ok(c) => c, Err(e) => { eprintln!("{e}"); return 1 } };
@@ -1546,5 +1551,15 @@ pub fn peer(args: &[String]) -> i32 {
                        tambem: duck msg <nome> \"texto\" · duck send-file <nome> <arquivo> · duck relay (servidor de relay)");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    #[test]
+    fn linha_do_run() {
+        assert_eq!(super::linha_run("ls", "__M__", true), "ls; echo \"__M__ $?\"");
+        let sem = super::linha_run("ls", "__M__", false);
+        if cfg!(windows) { assert!(sem.contains("$LASTEXITCODE")); } else { assert_eq!(sem, "ls; echo \"__M__ $?\""); }
     }
 }
