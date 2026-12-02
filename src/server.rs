@@ -605,7 +605,7 @@ fn spawn_pane(srv: &Arc<Server>, m: &mut Mux, o: SpawnOpts) -> Result<Id, String
         let script = proto::data_dir().join("shell").join("duck.ps1");
         argv.extend(["-NoExit".into(), "-Command".into(), format!(". '{}'", script.display())]);
     }
-    let cwd = o.cwd.clone().filter(|c| !c.starts_with('/') && std::path::Path::new(c).exists())
+    let cwd = o.cwd.clone().filter(|c| cwd_local_ok(c))
         .or_else(|| m.cfg.cwd.clone())
         .unwrap_or_else(|| config::home().to_string_lossy().to_string());
     let token = proto::random_hex(16);
@@ -4629,6 +4629,12 @@ pub fn run() {
     }
 }
 
+/// A pasta pedida serve de cwd local? No Windows, "/..." e caminho do WSL (vai pelo `--cd` do dominio) e nao
+/// serve; no Linux e no macOS, caminho absoluto e o normal.
+fn cwd_local_ok(c: &str) -> bool {
+    (!cfg!(windows) || !c.starts_with('/')) && std::path::Path::new(c).exists()
+}
+
 #[cfg(test)]
 pub(crate) mod testkit {
     //! Server de mentira para testes e benchmark: panes sem host, o mesmo
@@ -5219,3 +5225,14 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod cwd_tests {
+    #[test]
+    fn cwd_absoluto() {
+        let tmp = std::env::temp_dir();
+        let t = tmp.to_string_lossy();
+        assert!(super::cwd_local_ok(&t), "uma pasta que existe serve de cwd");
+        assert!(!super::cwd_local_ok("/nao/existe/duck-teste"));
+        if cfg!(windows) { assert!(!super::cwd_local_ok("/home")); }
+    }
+}
