@@ -1,0 +1,10 @@
+{
+  "name": "esteiras",
+  "title": "Esteiras",
+  "icon": "rocket",
+  "version": "0.1.0",
+  "category": "Agentes",
+  "description": "Esteiras de agentes (triagem, implementação, revisão, PR): agenda o despachante de cada esteira no server do Duck, mostra os cards por coluna, o que está rodando e os travados. Um perfil por esteira em ~/.duck/esteiras/*.toml",
+  "command": ["node", "dist/index.js"],
+  "permissions": []
+}
