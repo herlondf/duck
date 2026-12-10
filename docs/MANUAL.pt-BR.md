@@ -380,6 +380,15 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
 - O autosave grava, a cada 5 min, todos os workspaces e as sessões de agente
   (checkpoint). Depois de um reboot, a janela oferece restaurar, e o
   restaurar roda `claude --resume <sessão>` com o perfil certo, inclusive no WSL.
+- **Arquivar aba:** clique direito na aba → "Arquivar a aba" (ou `Ctrl+Shift+P` →
+  "Arquivar a aba"). A aba é gravada em `state/arquivo/` (título, cor, splits, pasta
+  de cada pane e a sessão do agente com o perfil) e fechada: o shell e o agente
+  saem e a memória é liberada. `Ctrl+Shift+P` → "Abas arquivadas" lista as
+  arquivadas (quando, workspace, pasta, perfil) com Restaurar e Apagar; restaurar
+  reabre no workspace de origem e roda `claude --resume <sessão>`. O Claude Code
+  apaga conversas antigas (30 dias por padrão, `cleanupPeriodDays`): a lista avisa
+  a partir de 25 dias. Pela CLI: `duck cli archive-tab [--index N]`,
+  `duck cli archived`, `duck cli unarchive --name <nome>`, `duck cli delete-archived --name <nome>`.
 - Panic numa conexão ou num pane fica registrado em
   `%LOCALAPPDATA%\duck\server.log` e não derruba o resto.
 - Se a GPU for perdida (driver reiniciou), a janela se recria.

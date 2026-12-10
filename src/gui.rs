@@ -1045,6 +1045,49 @@ impl Gui {
                 if self.tab_prev == 0 { return self.flash("Ainda nao ha aba anterior"); }
                 if let Err(e) = self.call(json!({"cmd": "tab-focus", "id": self.tab_prev})) { self.flash(&e); }
             }
+            "archive_tab" => {
+                let mut req = json!({"cmd": "archive-tab"});
+                if let Some(i) = args.first().and_then(|v| v.as_i64()) { req["index"] = json!(i); }
+                match self.call(req) {
+                    Ok(v) => self.flash(&format!("Aba \"{}\" arquivada (Ctrl+Shift+P > Abas arquivadas para restaurar)", v["title"].as_str().unwrap_or(""))),
+                    Err(e) => self.flash(&e),
+                }
+            }
+            "archived_tabs" => match self.call(json!({"cmd": "archived"})) {
+                Ok(v) => {
+                    let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let items: Vec<Item> = v["archived"].as_array().into_iter().flatten().map(|a| {
+                        let dias = agora.saturating_sub(a["saved_at"].as_u64().unwrap_or(agora)) / 86400;
+                        let quando = if dias == 0 { "hoje".to_string() } else if dias == 1 { "ontem".into() } else { format!("ha {dias} dias") };
+                        let perfil = a["agents"].as_array().and_then(|v| v.first()).and_then(|g| g["config_dir"].as_str())
+                            .and_then(|d| std::path::Path::new(d).file_name().map(|f| f.to_string_lossy().to_string())).unwrap_or_default();
+                        // O Claude Code apaga conversas antigas (30 dias por padrao): avisa antes
+                        let aviso = if dias >= 25 && !a["agents"].as_array().is_none_or(|v| v.is_empty()) { " · perto do limite de 30 dias do Claude" } else { "" };
+                        Item::new(a["title"].as_str().unwrap_or("aba"),
+                            &format!("{quando} · {} · {}{}{aviso}", a["workspace"].as_str().unwrap_or(""), a["cwd"].as_str().unwrap_or(""),
+                                if perfil.is_empty() { String::new() } else { format!(" · {perfil}") }),
+                            "archived_pick", vec![a["name"].clone(), a["title"].clone()])
+                    }).collect();
+                    if items.is_empty() { self.flash("Nenhuma aba arquivada"); } else { self.overlay = Some(Overlay::list("Abas arquivadas", items)); }
+                }
+                Err(e) => self.flash(&e),
+            },
+            "archived_pick" => {
+                let (name, title) = (s(0), s(1));
+                self.overlay = Some(Overlay::list(&title, vec![
+                    Item::new("Restaurar", "reabre a aba; o agente retoma a sessao", "unarchive", vec![json!(name.clone())]),
+                    Item::new("Apagar do arquivo", "a conversa continua no historico do Claude (claude --resume)", "delete_archived", vec![json!(name)]),
+                ]));
+            }
+            "unarchive" => match self.call(json!({"cmd": "unarchive", "name": s(0)})) {
+                Ok(v) => self.flash(&format!("Aba \"{}\" restaurada{}", v["title"].as_str().unwrap_or(""),
+                    if v["resumed"].as_bool() == Some(true) { "; retomando a sessao do agente" } else { "" })),
+                Err(e) => self.flash(&e),
+            },
+            "delete_archived" => match self.call(json!({"cmd": "delete-archived", "name": s(0)})) {
+                Ok(_) => self.flash("Aba arquivada apagada"),
+                Err(e) => self.flash(&e),
+            },
             "reopen_tab" => match self.call(json!({"cmd": "reopen-tab"})) {
                 Ok(v) => {
                     let t = v["title"].as_str().filter(|t| !t.is_empty()).map(|t| format!(" \"{t}\"")).unwrap_or_default();
@@ -1112,6 +1155,7 @@ impl Gui {
                     Item::new("Cor da aba", "", "tab_color", vec![]),
                     Item::new("Mover para outro workspace", &self.hint_for("move_tab_ws", None), "move_tab_ws", vec![]),
                     Item::new("Fechar a aba", "", "close_tab_idx", vec![json!(idx)]),
+                    Item::new("Arquivar a aba", "fecha e libera a memoria; restaura depois com o agente na mesma sessao", "archive_tab", vec![json!(idx)]),
                 ];
                 if self.frame.closed > 0 { items.push(Item::new("Reabrir a ultima aba fechada", &self.hint_for("reopen_tab", None), "reopen_tab", vec![])); }
                 self.overlay = Some(Overlay::list("Aba", items));
@@ -1510,6 +1554,8 @@ impl Gui {
             b("Pane flutuante (abre/esconde; continua rodando)", "float", vec![]),
             b("Nova aba", "new_tab", vec![]),
             b("Reabrir a ultima aba fechada (agente volta com a sessao)", "reopen_tab", vec![]),
+            b("Arquivar a aba (fecha e libera memoria; restaura depois)", "archive_tab", vec![]),
+            b("Abas arquivadas (restaurar ou apagar)", "archived_tabs", vec![]),
             b("Aba anterior (alternar entre as duas ultimas)", "tab_last", vec![]),
             b("Fixar/soltar a aba", "pin_tab", vec![]),
             b("Agentes: ir para o proximo que pede aprovacao", "next_blocked", vec![]),

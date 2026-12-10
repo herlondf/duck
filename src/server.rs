@@ -3460,6 +3460,82 @@ fn handle(srv: &Arc<Server>, a: &Value, caller: Caller) -> Result<Value, String>
             m.closed.push((ws, full));
             proto::ok(json!({"closed": i + 1}))
         }
+        "archive-tab" => {
+            // Arquiva a aba: grava em disco (pasta, comando, sessao do agente) e fecha os panes,
+            // liberando memoria. "unarchive" reabre semanas depois, com o agente retomando a sessao.
+            let client = arg_str(a, "client").unwrap_or("cli").to_string();
+            let wi = client_ws(m, srv, &client)?;
+            let w = &m.workspaces[wi];
+            let i = a.get("index").and_then(|v| v.as_i64()).map(|i| (i - 1).max(0) as usize).unwrap_or(w.active);
+            let t = w.tabs.get(i).ok_or("aba inexistente")?;
+            let ids = t.all();
+            let full = SavedTab {
+                title: t.title.clone(), zoomed: false, color: t.color.clone(), pinned: t.pinned,
+                active: t.root.leaves().iter().position(|x| *x == t.active).unwrap_or(0), root: save_node(m, &t.root),
+            };
+            let titulo = archive_title(&full);
+            let ws = w.name.clone();
+            let name = format!("{}-{}", now_secs(), titulo.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                .collect::<String>().split('-').filter(|x| !x.is_empty()).take(6).collect::<Vec<_>>().join("-"));
+            std::fs::create_dir_all(archive_dir()).map_err(|e| e.to_string())?;
+            let arq = ArchivedTab { ws, saved_at: now_secs(), tab: full };
+            std::fs::write(archive_dir().join(format!("{name}.json")), serde_json::to_vec(&arq).unwrap()).map_err(|e| e.to_string())?;
+            let before = m.closed.len();
+            for id in ids { close_pane(m, id); }
+            m.closed.truncate(before);
+            proto::ok(json!({"name": name, "title": titulo}))
+        }
+        "archived" => {
+            let mut v: Vec<Value> = std::fs::read_dir(archive_dir()).into_iter().flatten().flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .filter_map(|e| {
+                    let arq: ArchivedTab = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+                    let leaves = saved_leaves(&arq.tab.root);
+                    let agents: Vec<Value> = leaves.iter().filter_map(|l| match l {
+                        Saved::Leaf { agent: Some(ag), cwd, .. } => Some(json!({"cwd": cwd, "name": ag.name, "session": ag.session,
+                            "config_dir": ag.config_dir, "prompt": serde_json::to_value(ag).ok().and_then(|v| v["prompt"].as_str().map(String::from))})),
+                        _ => None,
+                    }).collect();
+                    let cwd = leaves.iter().find_map(|l| match l { Saved::Leaf { cwd, .. } => Some(cwd.clone()), _ => None }).unwrap_or_default();
+                    Some(json!({"name": e.path().file_stem()?.to_string_lossy(), "title": archive_title(&arq.tab), "workspace": arq.ws,
+                        "saved_at": arq.saved_at, "cwd": cwd, "panes": leaves.len(), "agents": agents}))
+                }).collect();
+            v.sort_by(|a, b| b["saved_at"].as_u64().cmp(&a["saved_at"].as_u64()));
+            proto::ok(json!({"archived": v}))
+        }
+        "unarchive" => {
+            let client = arg_str(a, "client").unwrap_or("cli").to_string();
+            let name = arg_str(a, "name").ok_or("falta name")?.to_string();
+            let f = archive_dir().join(format!("{}.json", name.replace(['/', '\\'], "_")));
+            let arq: ArchivedTab = serde_json::from_slice(&std::fs::read(&f).map_err(|_| format!("aba arquivada {name} nao existe"))?)
+                .map_err(|e| e.to_string())?;
+            let t = &arq.tab;
+            let mut pending = Vec::new();
+            let root = restore_node(srv, m, &t.root, &mut pending)?;
+            let leaves = root.leaves();
+            let mut tab = Tab::new(leaves[0], &t.title);
+            tab.active = leaves[t.active.min(leaves.len() - 1)];
+            tab.root = root;
+            tab.color = t.color.clone();
+            tab.pinned = t.pinned;
+            // Volta para o workspace de onde saiu (se ainda existe), senao o atual.
+            let wi = match m.workspaces.iter().position(|w| w.name == arq.ws) { Some(i) => i, None => client_ws(m, srv, &client)? };
+            let w = &mut m.workspaces[wi];
+            let at = if tab.pinned { w.tabs.iter().filter(|t| t.pinned).count() } else { w.tabs.len() };
+            w.tabs.insert(at, tab);
+            w.active = at;
+            let ws = w.name.clone();
+            view(m, &client, &ws);
+            let resumed = !pending.is_empty();
+            send_later(srv, pending);
+            let _ = std::fs::remove_file(&f);
+            proto::ok(json!({"resumed": resumed, "title": archive_title(&arq.tab), "workspace": ws}))
+        }
+        "delete-archived" => {
+            let name = arg_str(a, "name").ok_or("falta name")?;
+            std::fs::remove_file(archive_dir().join(format!("{}.json", name.replace(['/', '\\'], "_")))).map_err(|e| e.to_string())?;
+            proto::ok(json!({}))
+        }
         "block-output" => {
             let id = target(srv, m, a)?;
             m.panes.get_mut(&id).unwrap().resolve_marks();
@@ -3995,6 +4071,34 @@ struct SavedTab { title: String, zoomed: bool, active: usize, root: Saved, #[ser
 
 #[derive(Serialize, Deserialize)]
 struct SavedWs { name: String, saved_at: u64, active: usize, tabs: Vec<SavedTab> }
+
+/// Aba arquivada: fica em disco (state/arquivo/<nome>.json) com os panes fechados.
+#[derive(Serialize, Deserialize)]
+struct ArchivedTab { ws: String, saved_at: u64, tab: SavedTab }
+
+fn archive_dir() -> std::path::PathBuf { proto::state_dir().join("arquivo") }
+
+fn saved_leaves(s: &Saved) -> Vec<&Saved> {
+    match s {
+        Saved::Leaf { .. } => vec![s],
+        Saved::Split { a, b, .. } => { let mut v = saved_leaves(a); v.extend(saved_leaves(b)); v }
+    }
+}
+
+/// Nome para mostrar: o fixo da aba, senao o ultimo pedido ao agente, senao a pasta.
+fn archive_title(t: &SavedTab) -> String {
+    if !t.title.trim().is_empty() { return t.title.trim().to_string(); }
+    let leaves = saved_leaves(&t.root);
+    let prompt = leaves.iter().find_map(|l| match l {
+        Saved::Leaf { agent: Some(ag), .. } => serde_json::to_value(ag).ok().and_then(|v| v["prompt"].as_str().map(String::from)),
+        _ => None,
+    });
+    if let Some(p) = prompt.filter(|p| !p.trim().is_empty()) { return p.chars().take(60).collect(); }
+    leaves.iter().find_map(|l| match l {
+        Saved::Leaf { cwd, .. } => std::path::Path::new(cwd).file_name().map(|f| f.to_string_lossy().to_string()),
+        _ => None,
+    }).unwrap_or_else(|| "aba".into())
+}
 
 fn state_file(name: &str) -> std::path::PathBuf {
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || "-_ .".contains(c) { c } else { '_' }).collect();
