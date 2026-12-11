@@ -100,9 +100,21 @@ pub fn latest() -> Result<String, String> {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let out = quiet(std::process::Command::new(curl).args(["-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: duck-update", &url]))
         .stdin(std::process::Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
-    if !out.status.success() { return Err(format!("GitHub nao respondeu ({})", String::from_utf8_lossy(&out.stderr).trim())); }
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    v["tag_name"].as_str().map(|t| t.trim_start_matches('v').to_string()).ok_or_else(|| "release sem tag".into())
+    if out.status.success() {
+        let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+        if let Some(t) = v["tag_name"].as_str() { return Ok(t.trim_start_matches('v').to_string()); }
+    }
+    // A API sem token tem limite de 60 consultas por hora por IP (403 quando estoura, e outra ferramenta da
+    // maquina pode ter gasto). A pagina /releases/latest do site redireciona para a tag e nao tem esse limite.
+    let page = format!("https://github.com/{}/releases/latest", repo());
+    let head = quiet(std::process::Command::new(curl).args(["-sI", "--max-time", "15", "-A", "duck-update", &page]))
+        .stdin(std::process::Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
+    let txt = String::from_utf8_lossy(&head.stdout);
+    txt.lines().find_map(|l| {
+        let l = l.trim();
+        l.to_lowercase().starts_with("location:").then(|| l.rsplit("/tag/").next().map(|t| t.trim().trim_start_matches('v').to_string()))?
+    }).filter(|v| !v.is_empty() && !v.contains(':'))
+        .ok_or_else(|| format!("GitHub nao respondeu ({})", String::from_utf8_lossy(&out.stderr).trim()))
 }
 
 /// Versao nova, consultando no maximo uma vez a cada `max_age` (guarda em
