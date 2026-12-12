@@ -257,14 +257,44 @@ fn with_clip<T>(f: impl Fn(&mut arboard::Clipboard) -> Result<T, arboard::Error>
     })
 }
 
+/// Sessao Wayland (KDE, GNOME...) com o wl-clipboard instalado. O arboard daqui e so X11: o que um programa
+/// Wayland copia (o bloco de notas do KDE) nao aparece para ele, e o Duck dizia "clipboard vazio".
+#[cfg(target_os = "linux")]
+fn wayland_clip() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && ["/usr/bin/wl-paste", "/usr/local/bin/wl-paste"].iter().any(|p| std::path::Path::new(p).exists())
+}
+
 /// Copia texto. No Windows, quebra de linha vira CRLF (o Bloco de Notas e afins esperam).
 fn clip_set(text: &str) -> Result<(), String> {
     let t = if cfg!(windows) { text.replace("\r\n", "\n").replace('\n', "\r\n") } else { text.to_string() };
+    #[cfg(target_os = "linux")]
+    if wayland_clip() {
+        use std::io::Write;
+        // wl-copy fica em segundo plano servindo o texto (sem ele o conteudo some quando o Duck perde o foco)
+        if let Ok(mut ch) = std::process::Command::new("wl-copy").arg("--type").arg("text/plain;charset=utf-8")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+            if let Some(mut si) = ch.stdin.take() { let _ = si.write_all(t.as_bytes()); }
+            if ch.wait().is_ok_and(|s| s.success()) {
+                let _ = with_clip(|c| c.set_text(t.clone())); // os programas X11 (XWayland) tambem veem
+                return Ok(());
+            }
+        }
+    }
     with_clip(|c| c.set_text(t.clone()))
 }
 
 /// Texto do clipboard ("" se vazio).
-fn clip_get() -> String { with_clip(|c| c.get_text()).unwrap_or_default() }
+fn clip_get() -> String {
+    #[cfg(target_os = "linux")]
+    if wayland_clip() {
+        if let Ok(o) = std::process::Command::new("wl-paste").args(["--no-newline", "--type", "text"])
+            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() {
+            if o.status.success() && !o.stdout.is_empty() { return String::from_utf8_lossy(&o.stdout).to_string(); }
+        }
+    }
+    with_clip(|c| c.get_text()).unwrap_or_default()
+}
 
 fn clip_image() -> Option<arboard::ImageData<'static>> { with_clip(|c| c.get_image()).ok() }
 
