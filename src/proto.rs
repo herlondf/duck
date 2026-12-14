@@ -434,8 +434,11 @@ mod tests {
         assert_eq!(a, profile_tag(r"c:/users/HERLON.FILGUEIRA/AppData/Local/"));
         assert_ne!(a, profile_tag(r"C:\Users\herlon.filgueira.TP\AppData\Local"));
         assert_eq!(a.len(), 8);
-        if cfg!(windows) { assert!(pipe_name().ends_with(".sock") && legacy_pipe_name().is_some()); }
-        else { assert_eq!(legacy_pipe_name(), None); }
+        assert!(pipe_name().ends_with(".sock"));
+        // Elevado (o runner do CI no Windows roda como Administrador): pipe
+        // proprio e sem o nome antigo, que e da janela normal.
+        assert_eq!(pipe_name().ends_with("-admin.sock"), elevated());
+        assert_eq!(legacy_pipe_name().is_some(), cfg!(windows) && !elevated());
     }
 
     #[test]
