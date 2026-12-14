@@ -1020,6 +1020,7 @@ impl Gui {
             "split" => self.cmd(json!({"cmd": "spawn", "where": if s(0).is_empty() { "right".into() } else { s(0) },
                 "pane": ap, "domain": args.get(1).cloned().unwrap_or(Value::Null)})),
             "new_tab" => self.cmd(json!({"cmd": "spawn", "where": "tab", "domain": args.first().cloned().unwrap_or(Value::Null)})),
+            "new_tab_admin" => self.new_tab_admin(),
             "loop_prompt" => {
                 let ap = self.frame.active_pane;
                 let pane = if self.frame.panes.iter().any(|p| p.id == ap && !p.agent.is_empty()) { Some(ap) } else { self.agent_in_tab() };
@@ -2435,7 +2436,8 @@ impl Gui {
             let title = f.tabs.iter().find(|t| t.active).map(|t| t.title.split('|').next().unwrap_or("").trim().to_string()).filter(|t| !t.is_empty())
                 .or_else(|| f.panes.iter().find(|p| p.id == f.active_pane).map(|p| p.title.clone())).unwrap_or_default();
             if let Some(r) = &self.r {
-                r.window.set_title(&if title.is_empty() { format!("Duck · {}", f.workspace) } else { format!("{title} · Duck") });
+                let adm = if crate::proto::elevated() { "Administrador: " } else { "" };
+                r.window.set_title(&if title.is_empty() { format!("{adm}Duck · {}", f.workspace) } else { format!("{adm}{title} · Duck") });
             }
             // Pedido de aprovacao (OSC 52, acao de agente): pergunta uma vez.
             // O painel Computadores fica aberto esperando o outro lado: o pedido abre por cima.
@@ -2865,6 +2867,37 @@ fn with_conn<T>(conn: &Arc<Mutex<Option<Conn>>>, f: impl Fn(&mut Conn) -> Result
     let r = f(&mut c);
     *g = Some(c);
     r
+}
+
+impl Gui {
+    /// Aba de administrador. No Windows um processo nao elevado nao abre um
+    /// shell elevado no proprio pty: como no Windows Terminal, sobe outra
+    /// janela do Duck como Administrador (UAC), com server e sessoes proprios.
+    /// Fora do Windows, uma aba com `sudo -s` neste mesmo server.
+    fn new_tab_admin(&mut self) {
+        if crate::proto::elevated() { return self.builtin("new_tab", &[]); }
+        #[cfg(windows)]
+        {
+            let exe = match crate::gui_exe().map(Ok).unwrap_or_else(crate::proto::current_exe) {
+                Ok(e) => e,
+                Err(e) => return self.flash(&format!("Administrador: {e}")),
+            };
+            let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let (op, file, params) = (w("runas"), w(&exe.to_string_lossy()), w(""));
+            let r = unsafe {
+                windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 1)
+            };
+            // <= 32 e erro; o mais comum e o UAC recusado.
+            if (r as isize) <= 32 { self.flash("Janela de administrador cancelada"); }
+        }
+        #[cfg(not(windows))]
+        {
+            let cwd = self.frame.panes.iter().find(|p| p.id == self.frame.active_pane).filter(|p| p.domain.is_empty()).map(|p| p.cwd.clone()).filter(|c| !c.is_empty());
+            let mut req = json!({"cmd": "spawn", "where": "tab", "argv": ["sudo", "-s"], "title": "root"});
+            if let Some(c) = cwd { req["cwd"] = json!(c); }
+            self.cmd(req);
+        }
+    }
 }
 
 fn open_url(url: &str) {

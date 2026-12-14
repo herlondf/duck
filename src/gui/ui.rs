@@ -1607,6 +1607,11 @@ impl Gui {
             }
             // Botoes e alvos do ultimo quadro (o de cima primeiro).
             if let Some(a) = self.hits.iter().rev().find(|h| inside(h.r, (x, y))).map(|h| h.action.clone()) {
+                // Ctrl+clique no "+": aba de administrador, como no Windows Terminal.
+                let a = match a {
+                    Action::Builtin(n, args) if n == "new_tab" && args.is_empty() && self.mods.control_key() => Action::Builtin("new_tab_admin".into(), vec![]),
+                    a => a,
+                };
                 self.run(a);
                 self.redraw();
                 return;

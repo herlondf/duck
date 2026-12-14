@@ -18,9 +18,11 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
-    let d = base.join("duck");
+    // A janela de administrador e um mundo a parte (como no Windows Terminal):
+    // server, sessoes vivas e logs proprios; config e segredos ficam no home.
+    let d = base.join(if elevated() { "duck-admin" } else { "duck" });
     // O Duck se chamava Lasso: na 1a vez herda dados, sessoes vivas e historico.
-    if !d.exists() && base.join("lasso").is_dir() { let _ = copy_dir(&base.join("lasso"), &d); }
+    if !elevated() && !d.exists() && base.join("lasso").is_dir() { let _ = copy_dir(&base.join("lasso"), &d); }
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -50,11 +52,12 @@ pub fn state_dir() -> PathBuf {
 /// e uma de dominio, por exemplo) caiam no mesmo pipe, e o aviso de uma
 /// aparecia na tela da outra. Por isso leva uma marca do perfil (LOCALAPPDATA).
 pub fn pipe_name() -> String {
+    let adm = if elevated() { "-admin" } else { "" };
     if cfg!(windows) {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        format!("duck-{}-{}.sock", user_name(), profile_tag(&local))
+        format!("duck-{}-{}{adm}.sock", user_name(), profile_tag(&local))
     } else {
-        format!("duck-{}.sock", user_name())
+        format!("duck-{}{adm}.sock", user_name())
     }
 }
 
@@ -62,7 +65,8 @@ pub fn pipe_name() -> String {
 /// novo tambem atende por ele e os clientes tentam por ele (janela antiga
 /// aberta durante a atualizacao). None fora do Windows.
 pub fn legacy_pipe_name() -> Option<String> {
-    cfg!(windows).then(|| format!("duck-{}.sock", user_name()))
+    // A janela de administrador nao atende pelo nome antigo: ele e da normal.
+    (cfg!(windows) && !elevated()).then(|| format!("duck-{}.sock", user_name()))
 }
 
 fn user_name() -> String {
@@ -77,6 +81,29 @@ pub fn profile_tag(path: &str) -> String {
         h = h.wrapping_mul(0x0100_0193);
     }
     format!("{h:08x}")
+}
+
+/// Processo rodando como Administrador (Windows, token elevado). Fora do
+/// Windows sempre false: a aba de root e um `sudo` dentro do mesmo server.
+pub fn elevated() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+            let mut h = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) == 0 { return false; }
+            let mut e: TOKEN_ELEVATION = std::mem::zeroed();
+            let mut len = 0u32;
+            let ok = GetTokenInformation(h, TokenElevation, &mut e as *mut _ as _, std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+            CloseHandle(h);
+            ok != 0 && e.TokenIsElevated != 0
+        }
+        #[cfg(not(windows))]
+        false
+    })
 }
 
 pub fn token_path() -> PathBuf { data_dir().join("token") }

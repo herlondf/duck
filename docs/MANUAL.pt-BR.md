@@ -95,6 +95,7 @@ Para compilar, precisa do Rust (`winget install Rustlang.Rustup`) e do MSVC Buil
 | `Ctrl+Shift+X` | Modo cópia (vim: `hjkl`, `v` marca, `y` copia) |
 | `Ctrl+Shift+C` / `V` | Copiar / colar (seleção com mouse já copia) |
 | `Ctrl+clique` | Abrir link; em `arquivo:linha:coluna` abre no VS Code (`editor` na config) |
+| `Ctrl+clique` no `+` (ou em "Nova aba") | Aba de administrador: no Windows abre uma janela do Duck como Administrador (UAC), com sessões próprias, como no Windows Terminal; no Linux/macOS abre uma aba com `sudo -s` |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Fonte maior / menor / padrão |
 
 **Quick terminal:** `duck --quick` (ou `install.ps1 -Boot` com
