@@ -97,14 +97,49 @@ fn hook_event_state(agent: &str, ev: &Value) -> Option<&'static str> {
 pub fn hook(args: &[String]) -> i32 {
     let agent = args.first().map(|a| a.as_str()).unwrap_or("claude");
     let Some(&(agent, proc_name)) = HOOK_AGENTS.iter().find(|a| a.0 == agent) else { return 0 };
-    // Gemini le a saida como JSON: vazio ou texto vira aviso na tela dele.
-    if agent == "gemini" { println!("{{}}"); }
-    let Some(pane) = crate::proto::env("PANE") else { return 0 };
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
+    let out = hook_run(agent, proc_name, &ev);
+    // Gemini le a saida como JSON: vazio ou texto vira aviso na tela dele.
+    match out {
+        Some(o) => println!("{o}"),
+        None if agent == "gemini" => println!("{{}}"),
+        None => {}
+    }
+    0
+}
+
+/// Politica do Duck (crate::policy) para o pedido de permissao. Some: a
+/// resposta do hook (o agente nao pergunta) e o texto para o painel.
+fn hook_policy(agent: &str, ev: &Value) -> Option<(Value, String)> {
+    let name = ev["hook_event_name"].as_str().unwrap_or("").to_ascii_lowercase();
+    let asks = name == "permissionrequest" || (agent == "gemini" && name == "beforetool");
+    if !asks { return None; }
+    let (cfg, _) = crate::config::load_config();
+    if cfg.agent_policy.is_empty() { return None; }
+    let cwd = ev["cwd"].as_str().map(String::from)
+        .or_else(|| std::env::current_dir().ok().map(|d| d.to_string_lossy().to_string())).unwrap_or_default();
+    let home = crate::config::home().to_string_lossy().to_string();
+    let d = crate::policy::decide(&cfg.agent_policy, &cwd, &home, ev["tool_name"].as_str().unwrap_or(""), &ev["tool_input"])?;
+    let why = match &d { crate::policy::Decision::Allow(w) | crate::policy::Decision::Deny(w) => w.clone() };
+    let out = match (&d, agent) {
+        // Gemini: BeforeTool so nega (permitir sem perguntar nao existe la).
+        (crate::policy::Decision::Allow(_), "gemini") => return None,
+        (crate::policy::Decision::Deny(w), "gemini") => json!({"decision": "deny", "reason": w}),
+        _ => crate::policy::permission_output(&d, agent == "kiro"),
+    };
+    Some((out, why))
+}
+
+fn hook_run(agent: &str, proc_name: &str, ev: &Value) -> Option<Value> {
+    let ev = ev.clone();
+    let policy = hook_policy(agent, &ev);
+    let Some(pane) = crate::proto::env("PANE") else { return policy.map(|p| p.0) };
     let name = ev["hook_event_name"].as_str().unwrap_or("");
-    let Some(state) = hook_event_state(agent, &ev) else { return 0 };
+    // Decidido pela politica: o agente segue trabalhando, sem esperar voce.
+    let state = if policy.is_some() { Some("working") } else { hook_event_state(agent, &ev) };
+    let Some(state) = state else { return None };
     let claude = agent == "claude";
     let mut req = json!({
         "cmd": "set-state", "pane": pane.parse::<u64>().unwrap_or(0), "state": state,
@@ -120,6 +155,7 @@ pub fn hook(args: &[String]) -> i32 {
     }
     req["event"] = json!(name);
     if state == "blocked" { if let Some(t) = ask_text(&ev) { req["msg"] = json!(t); } }
+    if let Some((_, why)) = &policy { req["msg"] = json!(format!("{}: {why}", ask_text(&ev).unwrap_or_default())); }
     if matches!(name, "UserPromptSubmit" | "BeforeAgent") {
         if let Some(p) = ev["prompt"].as_str() { req["prompt"] = json!(p.chars().take(400).collect::<String>()); }
     }
@@ -141,7 +177,7 @@ pub fn hook(args: &[String]) -> i32 {
         }
     }
     if let Ok(mut c) = Conn::connect() { let _ = c.call(req); }
-    0
+    policy.map(|p| p.0)
 }
 
 /// O que o agente pede: "Bash(npm test)" (ferramenta e o essencial da entrada)
@@ -319,7 +355,7 @@ X-GNOME-Autostart-enabled=true
 }
 
 /// Eventos do Claude Code em que o Duck registra `duck hook`.
-const HOOK_EVENTS: [&str; 7] = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "SessionEnd"];
+const HOOK_EVENTS: [&str; 8] = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "PermissionRequest", "Stop", "SessionEnd"];
 
 /// Entrada do hook do Duck. No Windows o Claude Code roda `command` pelo Git
 /// Bash; sem ele cai no PowerShell, onde `"C:/.../duck.exe" hook` e erro de

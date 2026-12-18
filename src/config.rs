@@ -240,6 +240,8 @@ pub struct Config {
     /// Palavras que nao podem ir num commit/push (duck guard): nomes de
     /// cliente, de projeto... `guard = { words = {'acme'} }`.
     pub guard_words: Vec<String>,
+    /// Politica de permissao dos agentes por pasta (crate::policy).
+    pub agent_policy: Vec<crate::policy::Rule>,
     // ---- estabilidade / performance
     pub scrollback_mb: f64,
     pub max_fps: u32,
@@ -542,6 +544,9 @@ pub fn parse(t: &Table) -> Config {
         secret_patterns: list(t, "secret_patterns").unwrap_or_else(|| DEFAULT_SECRETS.iter().map(|s| s.to_string()).collect()),
         secret_mask: t.get::<Option<bool>>("secret_mask").ok().flatten().unwrap_or(true),
         guard_words: t.get::<Table>("guard").ok().and_then(|g| list(&g, "words")).unwrap_or_default(),
+        agent_policy: t.get::<Table>("agent_policy").map(|r| r.sequence_values::<Table>().flatten()
+            .map(|x| crate::policy::Rule { path: s(&x, "path", ""), allow: list(&x, "allow").unwrap_or_default(), deny: list(&x, "deny").unwrap_or_default() })
+            .filter(|r| !r.path.is_empty()).collect()).unwrap_or_default(),
         scrollback_mb: n(t, "scrollback_mb", 64.0),
         max_fps: n(t, "max_fps", 0.0) as u32,
         gpu_backend: s(t, "gpu_backend", "dx12"),

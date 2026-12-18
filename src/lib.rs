@@ -30,6 +30,7 @@ pub mod report;
 pub mod fcm;
 pub mod mobile;
 pub mod plugins;
+pub mod policy;
 pub mod proto;
 pub mod ptyhost;
 pub mod claude;

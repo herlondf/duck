@@ -388,6 +388,30 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
    - Ao restaurar, cada um volta pela sessão dele: `codex resume <id>`,
      `gemini --resume <id>`, `kiro-cli chat --resume`.
    - `duck doctor` mostra se os hooks estão em cada agente instalado.
+   **Política de permissão por projeto** (na `~/.duck.lua`):
+
+   ```lua
+   agent_policy = {
+     { path = "~/Projetos/duck", allow = { "Bash(cargo test*)", "Read(*)" }, deny = { "Bash(git push*)" } },
+     { path = "*", deny = { "Bash(rm -rf*)" } },
+   }
+   ```
+
+   Quando o agente pede permissão, o hook do Duck responde por você: `allow`
+   aprova sem perguntar, `deny` nega com o motivo, e sem regra que case ele
+   pergunta como sempre. Vale para Claude Code, Codex e Kiro; no Gemini só o
+   `deny` (ele não deixa um hook aprovar). O shell de qualquer agente casa
+   como `Bash(...)`.
+   - A política só vem da sua config, nunca de um arquivo do repositório:
+     um projeto baixado não consegue se autoaprovar.
+   - `deny` sempre vence `allow`.
+   - `allow` nunca vale para comando composto (`;`, `&&`, `|`, `$(`, crase,
+     redirecionamento, quebra de linha): `git status; rm -rf ~` não passa
+     por `Bash(git status*)`, e cada parte passa pelo `deny`.
+   - A decisão aparece no painel do agente ("permitido/negado pela política
+     do Duck"). Os hooks do Claude precisam do evento `PermissionRequest`:
+     rode o `duck install --hooks` de novo depois de atualizar.
+
    **Relatório:** cada turno de agente fica registrado (tempo trabalhando,
    pasta, sessão e tokens) em `<dados>/agent-turns.jsonl`. `duck report`, ou
    "Agentes: relatório de tempo e tokens" na paleta, mostra por repositório os
