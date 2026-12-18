@@ -1916,6 +1916,7 @@ impl Gui {
         let teardown = wt.teardown.as_ref().map(|t| if cfg!(windows) { format!("Push-Location '{here}'; {t}; Pop-Location; ") } else { format!("(cd '{here}' && {t}); ") }).unwrap_or_default();
         let port = worktree_ports().get(&here.to_lowercase().replace('\\', "/")).copied();
         let items = vec![
+            Item::new(format!("Revisar {branch} e comentar para o agente"), "linhas alteradas desde a base", "review", vec![]),
             Item::new(format!("Ver o diff de {branch} contra {base}"), "flutuante", "popup",
                 vec![ps(format!("git -C '{main}' -c color.ui=always --no-pager diff --stat {base}...{branch}; git -C '{main}' -c color.ui=always --no-pager diff {base}...{branch}"))]),
             Item::new(format!("Mesclar {branch} em {base} (no repo principal)"), main.clone(), "popup",
@@ -1993,7 +1994,13 @@ impl Gui {
     /// juntos para o agente da aba.
     fn open_review(&mut self) {
         let cwd = self.active().map(|p| p.cwd.clone()).unwrap_or_default();
-        let Some(diff) = git(&cwd, &["--no-pager", "diff", "-U0", "--no-color"]) else { return self.flash("Sem repositorio git neste pane") };
+        // Numa worktree de agente o que importa e tudo desde que a branch saiu
+        // da base: commits do agente + o que esta pendente. No repo principal,
+        // o pendente.
+        let since = review_base(&cwd);
+        let mut args = vec!["--no-pager", "diff", "-U0", "--no-color"];
+        if let Some((_, mb)) = &since { args.push(mb.as_str()); }
+        let Some(diff) = git(&cwd, &args) else { return self.flash("Sem repositorio git neste pane") };
         let mut items = Vec::new();
         if !self.review.is_empty() {
             items.push(Item::new(format!("Enviar {} comentarios ao agente", self.review.len()), "Enter", "review_send", vec![]));
@@ -2015,7 +2022,8 @@ impl Gui {
             }
         }
         if items.is_empty() { return self.flash("Nada alterado no repositorio"); }
-        self.overlay = Some(Overlay::list(&format!("Revisao: Enter comenta a linha ({} comentarios)", self.review.len()), items));
+        let what = since.map(|(base, _)| format!(" desde {base}")).unwrap_or_default();
+        self.overlay = Some(Overlay::list(&format!("Revisao{what}: Enter comenta a linha ({} comentarios)", self.review.len()), items));
     }
 
     /// Historico estilo atuin: desta pasta primeiro, depois o resto.
@@ -2750,6 +2758,18 @@ impl WorktreeCfg {
         if let Some(setup) = self.setup.as_deref().filter(|x| !x.trim().is_empty()) { s += &format!("{}; ", setup.replace("{port}", &port.to_string())); }
         s + agent
     }
+}
+
+/// Pane numa worktree (git dir diferente do comum): (branch base, merge-base
+/// com ela). A base e a branch do repositorio principal. None no repo principal.
+fn review_base(cwd: &str) -> Option<(String, String)> {
+    let dir = git(cwd, &["rev-parse", "--absolute-git-dir"])?;
+    let common = git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    if dir.trim() == common.trim() { return None; }
+    let main = std::path::Path::new(common.trim()).parent()?.to_string_lossy().to_string();
+    let base = git(&main, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string();
+    let mb = git(cwd, &["merge-base", &base, "HEAD"])?.trim().to_string();
+    (!mb.is_empty()).then_some((base, mb))
 }
 
 fn worktree_ports_file() -> std::path::PathBuf { crate::proto::data_dir().join("worktree-ports.json") }
@@ -3602,6 +3622,30 @@ pub fn run(startup: Vec<Value>, quick: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revisao_na_worktree_ve_os_commits_do_agente() {
+        let root = std::env::temp_dir().join(format!("duck-review-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main = root.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let m = main.to_string_lossy().to_string();
+        let g = |dir: &str, a: &[&str]| { assert!(git(dir, a).is_some(), "git {a:?}"); };
+        g(&m, &["init", "-q", "-b", "develop"]);
+        g(&m, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base"]);
+        let wt = root.join("wt").to_string_lossy().to_string();
+        g(&m, &["worktree", "add", "-q", "-b", "agente", &wt]);
+        std::fs::write(root.join("wt").join("a.txt"), "do agente\n").unwrap();
+        g(&wt, &["add", "a.txt"]);
+        g(&wt, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "agente"]);
+        // Commitado: o diff simples nao ve; o da revisao ve.
+        assert_eq!(git(&wt, &["--no-pager", "diff"]).unwrap_or_default().trim(), "");
+        let (base, mb) = review_base(&wt).expect("worktree");
+        assert_eq!(base, "develop");
+        assert!(git(&wt, &["--no-pager", "diff", &mb]).unwrap().contains("+do agente"));
+        assert!(review_base(&m).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn worktree_line_sets_port_env_and_setup() {
