@@ -456,9 +456,21 @@ fn read_image_file(raw: &[u8]) -> Option<Vec<u8>> {
 pub fn is_marker(uri: &str) -> bool { uri.starts_with("duckimg:") }
 
 /// Pode ter imagem neste pedaco? Barato: so procura os comecos possiveis.
+/// Pode ter imagem? Busca vetorizada (memmem) pelo comeco de cada protocolo,
+/// sem parar em cada ESC (cor tem um a cada poucos bytes); titulo, OSC 7/133
+/// e cores seguem pelo caminho rapido. No fim, um comeco cortado (o resto vem
+/// na proxima leitura) tambem conta.
 fn maybe_image(data: &[u8]) -> bool {
-    if data.last() == Some(&0x1b) { return true; }
-    data.windows(2).any(|w| w[0] == 0x1b && matches!(w[1], b'_' | b'P' | b']'))
+    use memchr::memmem::Finder;
+    use std::sync::OnceLock;
+    static KITTY: OnceLock<Finder<'static>> = OnceLock::new();
+    static ITERM: OnceLock<Finder<'static>> = OnceLock::new();
+    static DCS: OnceLock<Finder<'static>> = OnceLock::new();
+    if KITTY.get_or_init(|| Finder::new(b"\x1b_G")).find(data).is_some() { return true; }
+    if ITERM.get_or_init(|| Finder::new(b"\x1b]1337;File=")).find(data).is_some() { return true; }
+    if DCS.get_or_init(|| Finder::new(b"\x1bP")).find_iter(data).any(|i| !matches!(start_of(&data[i..]), Start::Other)) { return true; }
+    let tail = data.len().saturating_sub(16);
+    memchr::memchr_iter(0x1b, &data[tail..]).any(|i| matches!(start_of(&data[tail + i..]), Start::Partial))
 }
 
 enum Start { Image(Kind, usize), Partial, Other }
@@ -632,19 +644,27 @@ mod tests {
     fn b64(b: &[u8]) -> String { base64::engine::general_purpose::STANDARD.encode(b) }
 
     fn places(v: &[Piece]) -> Vec<&Place> { v.iter().filter_map(|p| if let Piece::Place(p) = p { Some(p) } else { None }).collect() }
+    /// `split`, com None (caminho rapido) virando o texto inteiro intacto.
+    fn run(g: &mut Gfx, d: &[u8]) -> Vec<Piece> { g.split(d).unwrap_or_else(|| vec![Piece::Text(d.to_vec())]) }
+
     fn text(v: &[Piece]) -> Vec<u8> { v.iter().flat_map(|p| if let Piece::Text(t) = p { t.clone() } else { vec![] }).collect() }
 
     #[test]
     fn sem_imagem_nao_copia() {
         let mut g = Gfx::new();
         assert!(g.split(b"\x1b[31mvermelho\x1b[0m\r\n").is_none());
+        // Titulo, cwd (OSC 7) e marcas de prompt (OSC 133) tambem seguem direto.
+        assert!(g.split(b"\x1b]0;titulo\x07\x1b]7;file:///tmp\x07\x1b]133;A\x07$ ").is_none());
+        assert!(g.split(b"\x1bP1$qm\x1b\\").is_none());
+        // Comeco de imagem cortado no fim: tem que ir pelo filtro.
+        assert!(g.split(b"abc\x1b_").is_some());
     }
 
     #[test]
     fn outras_sequencias_passam_intactas() {
         let mut g = Gfx::new();
         let s = b"a\x1b]0;titulo\x07b\x1b]1337;SetUserVar=x=eQ==\x07c\x1bP1$qm\x1b\\d\x1b_Xoutro\x1b\\e";
-        let out = g.split(s).unwrap();
+        let out = run(&mut g, s);
         assert_eq!(text(&out), s.to_vec());
         assert!(places(&out).is_empty());
     }
@@ -774,7 +794,7 @@ mod tests {
     #[test]
     fn dcs_que_nao_e_sixel_passa() {
         let mut g = Gfx::new();
-        let out = g.split(b"\x1bP1;2|abc\x1b\\").unwrap();
+        let out = run(&mut g, b"\x1bP1;2|abc\x1b\\");
         assert_eq!(text(&out), b"\x1bP1;2|abc\x1b\\".to_vec());
     }
 
