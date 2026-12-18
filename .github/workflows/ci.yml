@@ -17,6 +17,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Desempenho do terminal (scripts/bench-compare.sh): compila a base e o
+  # commit novo no mesmo runner e falha se o feed ou o frame piorar mais de 10%.
+  bench:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libxkbcommon-dev libwayland-dev libx11-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench
+      - name: Comparar com a base
+        run: scripts/bench-compare.sh "${{ github.event.pull_request.base.sha || 'origin/main' }}" 10 | tee -a "$GITHUB_STEP_SUMMARY"
+
   test:
     strategy:
       fail-fast: false
