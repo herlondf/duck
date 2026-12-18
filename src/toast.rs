@@ -78,6 +78,7 @@ pub fn run(arg: &str) -> i32 {
     let proxy = el.create_proxy();
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            if !crate::proto::peer_is_me(&conn) { continue; }
             for line in BufReader::new(conn).lines().map_while(Result::ok) {
                 if let Ok(v) = serde_json::from_str::<Value>(&line) { if proxy.send_event(v).is_err() { return; } }
             }

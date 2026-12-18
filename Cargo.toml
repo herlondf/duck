@@ -56,6 +56,10 @@ windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm", "Win32_Fou
 zbus = "5.19.0"
 x11rb = { version = "0.13.2", default-features = false }
 
+# Unix: geteuid para recusar conexoes locais de outro usuario.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }
 

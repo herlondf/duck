@@ -53,6 +53,8 @@ mod imp {
     pub fn set(name: &str, value: &str) -> Result<(), String> {
         let p = path(name);
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        crate::proto::private(p.parent().unwrap(), 0o700);
         std::fs::write(&p, value).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)); }

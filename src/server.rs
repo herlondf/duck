@@ -4458,6 +4458,7 @@ fn recover(srv: &Arc<Server>) {
 // ------------------------------------------------------------------ conexoes
 
 fn serve_conn(srv: Arc<Server>, conn: Stream, token: String) {
+    if !proto::peer_is_me(&conn) { proto::log("conexao recusada: outro usuario"); return; }
     let mut reader = BufReader::new(conn);
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() { return; }

@@ -205,6 +205,8 @@ pub fn run(spec_path: &str) -> i32 {
         let out = out.clone();
         std::thread::spawn(move || {
             for conn in lout.incoming().flatten() {
+                // Outro usuario da maquina nao le a saida (nem o historico) deste shell.
+                if !crate::proto::peer_is_me(&conn) { continue; }
                 let mut g = out.lock().unwrap();
                 let mut conn = conn;
                 let replay: Vec<u8> = g.0.iter().copied().collect();
@@ -216,6 +218,8 @@ pub fn run(spec_path: &str) -> i32 {
     {
         std::thread::spawn(move || {
             for conn in lin.incoming().flatten() {
+                // Nem digita nele.
+                if !crate::proto::peer_is_me(&conn) { continue; }
                 let mut conn = conn;
                 while let Ok((t, data)) = read_frame(&mut conn) {
                     match t {

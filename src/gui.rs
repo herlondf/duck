@@ -2980,6 +2980,7 @@ fn quick_listen(proxy: EventLoopProxy<UserEv>) {
     };
     std::thread::spawn(move || {
         for conn in l.incoming().flatten() {
+            if !crate::proto::peer_is_me(&conn) { continue; }
             let Some(Ok(line)) = std::io::BufReader::new(conn).lines().next() else { continue };
             if !line.starts_with("toggle") { continue; }
             #[cfg(target_os = "linux")]

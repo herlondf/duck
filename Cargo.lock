@@ -1004,6 +1004,7 @@ dependencies = [
  "glyphon",
  "image",
  "interprocess",
+ "libc",
  "mlua",
  "pollster",
  "portable-pty",

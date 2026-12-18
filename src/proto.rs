@@ -24,7 +24,21 @@ pub fn data_dir() -> PathBuf {
     // O Duck se chamava Lasso: na 1a vez herda dados, sessoes vivas e historico.
     if !elevated() && !d.exists() && base.join("lasso").is_dir() { let _ = copy_dir(&base.join("lasso"), &d); }
     let _ = std::fs::create_dir_all(&d);
+    // So o dono entra: ali ficam o token da API, o texto das telas e os logs.
+    // Uma vez por processo (inclusive nas instalacoes antigas, que eram 755).
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| private(&d, 0o700));
+    }
     d
+}
+
+/// Permissao unix do caminho (pastas 0700, arquivos 0600).
+#[cfg(unix)]
+pub fn private(p: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
 }
 
 pub fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
@@ -106,6 +120,52 @@ pub fn elevated() -> bool {
     })
 }
 
+/// Quem conectou num socket/pipe local do Duck e o mesmo usuario deste
+/// processo (ou o root, que ja pode tudo)? O nome dos pipes nao e segredo
+/// (no Linux aparece em /proc/net/unix; no Windows, na lista de pipes), entao
+/// todo listener confere isto antes de ler ou escrever qualquer coisa.
+pub fn peer_is_me(s: &Stream) -> bool {
+    use interprocess::local_socket::traits::StreamCommon;
+    let Ok(c) = s.peer_creds() else { return false };
+    #[cfg(unix)]
+    {
+        let me = unsafe { libc::geteuid() };
+        c.euid().is_some_and(|u| u == me || u == 0)
+    }
+    #[cfg(windows)]
+    {
+        c.pid().is_some_and(|pid| win_same_user(pid as u32))
+    }
+}
+
+/// O processo `pid` roda com o mesmo SID de usuario que este?
+#[cfg(windows)]
+fn win_same_user(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    // Buffer do TOKEN_USER (a estrutura + o SID logo depois).
+    unsafe fn user_of(proc: HANDLE) -> Option<Vec<u64>> {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(proc, TOKEN_QUERY, &mut tok) == 0 { return None; }
+        let mut buf = vec![0u64; 64];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as _, (buf.len() * 8) as u32, &mut len);
+        CloseHandle(tok);
+        (ok != 0).then_some(buf)
+    }
+    unsafe {
+        let Some(me) = user_of(GetCurrentProcess()) else { return false };
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return false; }
+        let other = user_of(h);
+        CloseHandle(h);
+        let Some(other) = other else { return false };
+        let (a, b) = (&*(me.as_ptr() as *const TOKEN_USER), &*(other.as_ptr() as *const TOKEN_USER));
+        EqualSid(a.User.Sid, b.User.Sid) != 0
+    }
+}
+
 pub fn token_path() -> PathBuf { data_dir().join("token") }
 
 pub fn read_token() -> String {
@@ -115,7 +175,17 @@ pub fn read_token() -> String {
 /// Token novo a cada start do server: 128 bits aleatorios.
 pub fn new_token() -> String {
     let s = random_hex(16);
-    std::fs::write(token_path(), &s).expect("gravar token");
+    let p = token_path();
+    // Cria ja com 0600 (sem janela em que outro usuario le) e corrige o antigo.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p).expect("gravar token");
+        private(&p, 0o600);
+        f.write_all(s.as_bytes()).expect("gravar token");
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&p, &s).expect("gravar token");
     s
 }
 
@@ -426,6 +496,16 @@ pub fn ok(extra: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_do_mesmo_usuario_e_aceito() {
+        use interprocess::local_socket::{GenericNamespaced, ListenerOptions};
+        let name = format!("duck-test-peer-{}", random_hex(6));
+        let l = ListenerOptions::new().name(name.clone().to_ns_name::<GenericNamespaced>().unwrap()).create_sync().unwrap();
+        let t = std::thread::spawn(move || l.incoming().next().unwrap().map(|c| peer_is_me(&c)).unwrap());
+        let _c = Stream::connect(name.to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+        assert!(t.join().unwrap());
+    }
 
     #[test]
     fn pipe_por_perfil() {
