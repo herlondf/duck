@@ -202,14 +202,69 @@ pub fn busy_reason(list: &Value) -> Option<String> {
     }
 }
 
-/// Linux/macOS: o get.sh da versao nova (o server quem chamou reinicia).
-/// DUCK_NO_WIZARD: atualizacao nao pergunta nada, nem por /dev/tty.
+/// Nome do pacote do release para esta plataforma (sem extensao).
+pub fn package_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("duck-linux-x86_64"),
+        ("linux", "aarch64") => Some("duck-linux-arm64"),
+        ("macos", "aarch64") => Some("duck-macos-arm64"),
+        ("windows", "x86_64") => Some("duck-windows-x86_64"),
+        _ => None,
+    }
+}
+
+/// Baixa `pkg`, o SHA256SUMS e a assinatura dele para `dir`; so devolve Ok se
+/// o SHA256SUMS estiver assinado pela chave dos releases e o hash do pacote
+/// conferir. Release sem assinatura (antes da 0.7.1) nao e aceito.
+fn fetch_verified(curl: &Path, base: &str, pkg: &str, dir: &Path) -> Result<PathBuf, String> {
+    fetch_verified_with(crate::sshsig::RELEASE_KEY, curl, base, pkg, dir)
+}
+
+fn fetch_verified_with(key: &str, curl: &Path, base: &str, pkg: &str, dir: &Path) -> Result<PathBuf, String> {
+    for f in [pkg, "SHA256SUMS", "SHA256SUMS.sig"] {
+        let out = quiet(std::process::Command::new(curl).args(["-fsSL", "--max-time", "300", "-A", "duck-update", "-o"]).arg(dir.join(f))
+            .arg(format!("{base}/{f}")).stdin(std::process::Stdio::null())).output().map_err(|e| format!("baixar {f}: {e}"))?;
+        if !out.status.success() {
+            if f == "SHA256SUMS.sig" { return Err("release sem assinatura: atualize pelo get.sh/get.ps1".into()); }
+            return Err(format!("baixar {f}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+    }
+    let sums = std::fs::read(dir.join("SHA256SUMS")).map_err(|e| e.to_string())?;
+    let sig = std::fs::read_to_string(dir.join("SHA256SUMS.sig")).map_err(|e| e.to_string())?;
+    crate::sshsig::verify(key, crate::sshsig::NAMESPACE, &sums, &sig)
+        .map_err(|e| format!("assinatura do release: {e}"))?;
+    let want = sum_for(&String::from_utf8_lossy(&sums), pkg).ok_or_else(|| format!("SHA256SUMS sem {pkg}"))?;
+    let got = sha256_hex(&std::fs::read(dir.join(pkg)).map_err(|e| e.to_string())?);
+    if got != want { return Err(format!("checksum nao confere: {pkg}")); }
+    Ok(dir.join(pkg))
+}
+
+/// Hash de `pkg` numa linha "hash  nome" (ou "hash *nome") do SHA256SUMS.
+fn sum_for(sums: &str, pkg: &str) -> Option<String> {
+    sums.lines().find_map(|l| { let mut it = l.split_whitespace(); let h = it.next()?; (it.next()?.trim_start_matches('*') == pkg).then(|| h.to_lowercase()) })
+}
+
+/// Linux/macOS: baixa e confere o pacote aqui (assinatura + hash) e roda o
+/// install.sh que veio dentro dele, o mesmo que o get.sh rodaria. Nada de
+/// `curl | sh`: so executa o que a chave dos releases assinou.
 #[cfg(not(windows))]
 fn install_platform(tag: &str, _restart: bool) -> Result<String, String> {
-    let base = format!("https://raw.githubusercontent.com/{}/{tag}", repo());
-    let out = quiet(std::process::Command::new("sh").args(["-c", &format!("curl -fsSL {base}/get.sh | sh")])
+    let name = package_name().ok_or("sem pacote pronto para esta plataforma")?;
+    let pkg = format!("{name}.tar.gz");
+    let tmp = TempDir(std::env::temp_dir().join(format!("duck-update-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&tmp.0);
+    std::fs::create_dir_all(&tmp.0).map_err(|e| e.to_string())?;
+    crate::proto::private(&tmp.0, 0o700);
+    let base = format!("https://github.com/{}/releases/download/{tag}", repo());
+    let file = fetch_verified(Path::new("curl"), &base, &pkg, &tmp.0)?;
+    let out = quiet(std::process::Command::new("tar").arg("xzf").arg(&file).arg("-C").arg(&tmp.0).stdin(std::process::Stdio::null()))
+        .output().map_err(|e| format!("tar: {e}"))?;
+    if !out.status.success() { return Err(format!("extrair o pacote: {}", String::from_utf8_lossy(&out.stderr).trim())); }
+    let script = tmp.0.join(name).join("install.sh");
+    if !script.is_file() { return Err("pacote sem install.sh".into()); }
+    let out = quiet(std::process::Command::new("bash").arg(&script)
         .env("DUCK_VERSION", tag).env("DUCK_REPO", repo()).env("DUCK_NO_WIZARD", "1").stdin(std::process::Stdio::null()))
-        .output().map_err(|e| format!("sh: {e}"))?;
+        .output().map_err(|e| format!("bash: {e}"))?;
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if out.status.success() { Ok(text) } else { Err(text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("instalador falhou").trim().to_string()) }
 }
@@ -238,14 +293,7 @@ fn install_platform(tag: &str, restart: bool) -> Result<String, String> {
         if out.status.success() { Ok(()) } else { Err(format!("{what}: {}", String::from_utf8_lossy(&out.stderr).trim())) }
     };
     let base = format!("https://github.com/{}/releases/download/{tag}", repo());
-    for f in [PKG, "SHA256SUMS"] {
-        run(std::process::Command::new(sys.join("curl.exe")).args(["-fsSL", "--max-time", "300", "-A", "duck-update", "-o"]).arg(tmp.0.join(f)).arg(format!("{base}/{f}")), &format!("baixar {f}"))?;
-    }
-    let sums = std::fs::read_to_string(tmp.0.join("SHA256SUMS")).map_err(|e| e.to_string())?;
-    let want = sums.lines().find_map(|l| { let mut it = l.split_whitespace(); let h = it.next()?; (it.next()?.trim_start_matches('*') == PKG).then(|| h.to_lowercase()) })
-        .ok_or("SHA256SUMS sem o pacote do Windows")?;
-    let got = sha256_hex(&std::fs::read(tmp.0.join(PKG)).map_err(|e| e.to_string())?);
-    if got != want { return Err(format!("checksum nao confere: {PKG}")); }
+    fetch_verified(&sys.join("curl.exe"), &base, PKG, &tmp.0)?;
     run(std::process::Command::new(sys.join("tar.exe")).arg("-xf").arg(tmp.0.join(PKG)).arg("-C").arg(&new), "extrair o pacote")?;
     if !new.join("duck.exe").is_file() || !new.join("duckw.exe").is_file() { return Err("pacote sem duck.exe/duckw.exe".into()); }
 
@@ -285,9 +333,7 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
 }
 
 /// Apaga a pasta quando sai de escopo (deu certo ou nao).
-#[cfg(windows)]
 struct TempDir(PathBuf);
-#[cfg(windows)]
 impl Drop for TempDir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
@@ -518,6 +564,58 @@ mod tests {
         assert!(!newer("0.1.3", "0.1.3"));
         assert!(!newer("0.1.2", "0.1.3"));
         assert!(!newer("0.1.3", "0.1.3.0"));
+    }
+
+    /// Release de mentira em file:// assinado pela chave de TESTE do sshsig.
+    fn fake_release(dir: &Path, pkg: &[u8], sums: &str, sig: Option<&str>) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("pkg.bin"), pkg).unwrap();
+        std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+        if let Some(s) = sig { std::fs::write(dir.join("SHA256SUMS.sig"), s).unwrap(); }
+        format!("file://{}", dir.display())
+    }
+
+    const TEST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEe582rBMAEd4/Asnyx7ko5i53NcRTqtKTCfiKmjyahF test";
+    const SUMS: &str = "957cd7f69dd2d4e3ca7b34fe699a1b67fe3cd21b10cd2bb31be130624386b350  pkg.bin\n";
+    const SIG: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgR7nzasEwAR3j8CyfLHuSjmLnc1
+xFOq0pMJ+IqaPJqEUAAAAMZHVjay1yZWxlYXNlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3Nz
+aC1lZDI1NTE5AAAAQDVab9isdAeyqmSH7UGrjCVhuuFc2PCLH5pG4t8tm738S4Mfuj3185
+dtYWVHfD8Z/YK/HHYrOj7F3Zlsg+QqEQA=
+-----END SSH SIGNATURE-----
+";
+
+    #[cfg(unix)]
+    #[test]
+    fn pacote_assinado() {
+        let root = std::env::temp_dir().join(format!("duck-sig-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let curl = Path::new("curl");
+        let run = |name: &str, pkg: &[u8], sums: &str, sig: Option<&str>| {
+            let src = root.join(name).join("rel");
+            let base = fake_release(&src, pkg, sums, sig);
+            let out = root.join(name).join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            fetch_verified_with(TEST_KEY, curl, &base, "pkg.bin", &out).map(|_| ())
+        };
+        assert_eq!(run("ok", b"pacote de teste\n", SUMS, Some(SIG)), Ok(()));
+        // Pacote trocado, SHA256SUMS assinado intacto: o hash nao confere.
+        assert!(run("pkg", b"pacote do atacante\n", SUMS, Some(SIG)).unwrap_err().contains("checksum"));
+        // Pacote e SHA256SUMS trocados juntos: a assinatura nao confere.
+        let evil = format!("{}  pkg.bin\n", sha256_hex(b"pacote do atacante\n"));
+        assert!(run("sums", b"pacote do atacante\n", &evil, Some(SIG)).unwrap_err().contains("assinatura"));
+        // Sem .sig (release antigo ou removido): recusa.
+        assert!(run("nosig", b"pacote de teste\n", SUMS, None).unwrap_err().contains("sem assinatura"));
+        // Assinado por outra chave (a dos releases nao assinou este).
+        assert!(fetch_verified(curl, &format!("file://{}", root.join("ok").join("rel").display()), "pkg.bin", &root.join("ok").join("out")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sum_por_nome() {
+        assert_eq!(sum_for("AA  a.zip\nbb *b.tar.gz\n", "b.tar.gz").as_deref(), Some("bb"));
+        assert_eq!(sum_for("aa  a.zip\n", "a.zip").as_deref(), Some("aa"));
+        assert_eq!(sum_for("aa  a.zip.old\n", "a.zip"), None);
     }
 
     #[test]

@@ -31,6 +31,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+      - name: Install scripts (Linux)
+        if: runner.os == 'Linux'
+        run: sh -n get.sh && bash -n install.sh
+      - name: Install scripts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($f in 'get.ps1', 'install.ps1') {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs)
+            if ($errs) { $errs | Out-String | Write-Error; exit 1 }
+          }
+          # A conferencia de assinatura do get.ps1 (ssh-keygen do Windows, arquivo na entrada).
+          $t = Join-Path $env:RUNNER_TEMP 'sig'; New-Item -ItemType Directory -Force $t | Out-Null
+          ssh-keygen -q -t ed25519 -N '' -C t -f "$t\k"
+          Set-Content "$t\SHA256SUMS" "abc  x.zip" -Encoding ascii
+          ssh-keygen -Y sign -q -f "$t\k" -n duck-release "$t\SHA256SUMS"
+          $pub = (Get-Content "$t\k.pub").Split(' ')[0..1] -join ' '
+          Set-Content "$t\allowed" "duck-release namespaces=`"duck-release`" $pub" -Encoding ascii
+          $kg = (Get-Command ssh-keygen).Source
+          $p = Start-Process $kg -ArgumentList @('-Y', 'verify', '-f', "`"$t\allowed`"", '-I', 'duck-release', '-n', 'duck-release', '-s', "`"$t\SHA256SUMS.sig`"") `
+            -RedirectStandardInput "$t\SHA256SUMS" -RedirectStandardOutput "$t\o" -RedirectStandardError "$t\e" -NoNewWindow -Wait -PassThru
+          Get-Content "$t\o", "$t\e"
+          if ($p.ExitCode) { throw 'verify falhou' }
       - uses: actions/setup-node@v7
         with:
           node-version: 22

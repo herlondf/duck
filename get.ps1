@@ -35,6 +35,24 @@ try {
   $want = if ($line) { ($line -split '\s+')[0] } else { '' }
   $got = (Get-FileHash "$tmp\$name" -Algorithm SHA256).Hash
   if (-not $want -or $want -ne $got) { throw "Checksum nao confere / checksum mismatch: $name" }
+  # Assinatura do SHA256SUMS pela chave dos releases (desde a 0.7.1), com o
+  # ssh-keygen do OpenSSH do Windows. O ultimo release tem que estar assinado.
+  $key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINL22VdjoTwIg519rlJ8hvTnQl0Ur1CcQazM07RtLriq'
+  $sig = "$tmp\SHA256SUMS.sig"
+  $hasSig = $true
+  try { Invoke-WebRequest "$base/SHA256SUMS.sig" -OutFile $sig -UseBasicParsing } catch { $hasSig = $false }
+  if ($hasSig) {
+    $kg = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+    if ($kg) {
+      Set-Content "$tmp\allowed" "duck-release namespaces=`"duck-release`" $key" -Encoding ascii
+      # Arquivo direto na entrada (o pipe do PowerShell muda bytes e quebra de linha).
+      $p = Start-Process $kg.Source -ArgumentList @('-Y', 'verify', '-f', "`"$tmp\allowed`"", '-I', 'duck-release', '-n', 'duck-release', '-s', "`"$sig`"") `
+        -RedirectStandardInput "$tmp\SHA256SUMS" -RedirectStandardOutput "$tmp\verify.out" -RedirectStandardError "$tmp\verify.err" -NoNewWindow -Wait -PassThru
+      if ($p.ExitCode) { throw 'Assinatura do release nao confere / release signature mismatch' }
+      Write-Host 'Assinatura conferida / signature verified'
+    } else { Write-Warning 'Sem ssh-keygen: so o checksum foi conferido / no ssh-keygen: checksum only' }
+  } elseif (-not $env:DUCK_VERSION) { throw "Release sem assinatura / unsigned release: $base" }
+  else { Write-Warning "$($env:DUCK_VERSION) nao tem assinatura (anterior a 0.7.1) / unsigned (before 0.7.1)" }
 
   $dest = Join-Path $env:LOCALAPPDATA 'Duck'
   # Extensoes antigas saem (arquivos apagados numa versao nova nao ficam para tras).

@@ -36,6 +36,7 @@ pub mod render;
 pub mod secret;
 pub mod server;
 pub mod setup;
+pub mod sshsig;
 pub mod toast;
 pub mod translate;
 pub mod update;

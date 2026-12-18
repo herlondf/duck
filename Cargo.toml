@@ -32,6 +32,7 @@ getrandom = "0.3.4"
 qrcode = { version = "0.14", default-features = false }
 rsa = "0.9"
 sha2 = { version = "0.10", features = ["oid"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
 sysinfo = { version = "0.40.1", default-features = false, features = ["system", "network"] }
 wasmi = { version = "2.0.0", features = ["wat"] }
 wgpu = "30.0.1"

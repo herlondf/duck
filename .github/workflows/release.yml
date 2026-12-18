@@ -124,6 +124,21 @@ jobs:
             echo
             git log --no-merges --format='- %s' ${prev:+$prev..}HEAD
           } > notes.md
+      - name: Sign
+        # Assina o SHA256SUMS (ssh-keygen -Y sign, Ed25519). O atualizador do
+        # Duck e o get.sh/get.ps1 conferem com a chave publica de src/sshsig.rs;
+        # a conferencia aqui garante que o secret e o par dessa chave.
+        env:
+          KEY: ${{ secrets.DUCK_SIGNING_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::secret DUCK_SIGNING_KEY ausente"; exit 1; }
+          k="$RUNNER_TEMP/signing.key"
+          (umask 077; printf '%s\n' "$KEY" > "$k")
+          ssh-keygen -Y sign -q -f "$k" -n duck-release dist/SHA256SUMS
+          rm -f "$k"
+          pub=$(sed -n 's/^pub const RELEASE_KEY: &str = "\(ssh-ed25519 [^ ]*\) .*/\1/p' src/sshsig.rs)
+          printf 'duck-release namespaces="duck-release" %s\n' "$pub" > "$RUNNER_TEMP/allowed"
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed" -I duck-release -n duck-release -s dist/SHA256SUMS.sig < dist/SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
