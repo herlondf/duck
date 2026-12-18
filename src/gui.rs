@@ -587,6 +587,8 @@ pub struct Gui {
     last_loop_check: String,
     /// Apresentacao ao abrir a janela (o pato).
     splash: Option<Instant>,
+    /// Primeira execucao: a apresentacao abre quando o pato sai.
+    welcome_due: bool,
     /// Painel lateral do sistema (clique em CPU/RAM na barra).
     sys_panel: bool,
     /// Extensoes (src/gui/ext.rs): processos, visoes, status.
@@ -655,6 +657,7 @@ fn default_shortcuts() -> Vec<(String, Action)> {
         b("Novo agente", "agent_new", vec![]),
         b("Avisos", "inbox", vec![]),
         b("Todos os atalhos", "menu", vec![json!("atalhos")]),
+        b("Apresentação do Duck (3 passos)", "welcome", vec![json!(1)]),
     ]
 }
 
@@ -684,7 +687,7 @@ impl Gui {
             ws_anim: None, cursor_anim: None, cursor_shown: [0.0, 0.0], last_key: Instant::now(), dead: None, tab_hover: None, tab_preview: None,
             tab_drag: None, badge_drag: None, badge_rects: vec![], badge_row: (0.0, 0.0), shortcuts: vec![], menus: vec![], ext_order: vec![], div_drag: None, title_click: Instant::now() - Duration::from_secs(5), resize_edge: None,
             collapsed: HashMap::new(), pinned: HashMap::new(), search_hits: None, composer: None, ac: None, ac_dismissed: String::new(),
-            usage: HashMap::new(), exe_cache: HashMap::new(), git_cache: HashMap::new(), started: Instant::now(), toasted: HashMap::new(), last_loop_check: String::new(), splash: None, sys_panel: false, exts: Default::default(), ext_panel: None, ext_w: 400.0, ext_drag: false, ext_scroll: 0.0, ext_content: 0.0, ext_context: None,
+            usage: HashMap::new(), exe_cache: HashMap::new(), git_cache: HashMap::new(), started: Instant::now(), toasted: HashMap::new(), last_loop_check: String::new(), splash: None, welcome_due: false, sys_panel: false, exts: Default::default(), ext_panel: None, ext_w: 400.0, ext_drag: false, ext_scroll: 0.0, ext_content: 0.0, ext_context: None,
             tab_cur: 0, tab_prev: 0, palette_rank: load_palette_rank(), scroll_base: HashMap::new(), pane_drag: None,
             peer_status: HashMap::new(), peer_found: None, peer_info: HashMap::new(), peer_state: Value::Null, update_ver: None, updating: false, update_retry: false,
             access: None, access_on: false, access_prev: HashMap::new(), access_focus: accesskit::NodeId(0),
@@ -1025,6 +1028,8 @@ impl Gui {
                 "pane": ap, "domain": args.get(1).cloned().unwrap_or(Value::Null)})),
             "new_tab" => self.cmd(json!({"cmd": "spawn", "where": "tab", "domain": args.first().cloned().unwrap_or(Value::Null)})),
             "new_tab_admin" => self.new_tab_admin(),
+            "welcome" => self.welcome(n(0, 1)),
+            "welcome_done" => { self.overlay = None; }
             "loop_prompt" => {
                 let ap = self.frame.active_pane;
                 let pane = if self.frame.panes.iter().any(|p| p.id == ap && !p.agent.is_empty()) { Some(ap) } else { self.agent_in_tab() };
@@ -2894,6 +2899,37 @@ fn with_conn<T>(conn: &Arc<Mutex<Option<Conn>>>, f: impl Fn(&mut Conn) -> Result
 }
 
 impl Gui {
+    /// Apresentacao da primeira execucao, em 3 passos: o que o Duck faz que
+    /// outros terminais nao fazem e onde achar. Enter avanca; reabre pela paleta.
+    fn welcome(&mut self, step: i64) {
+        let _ = std::fs::write(crate::proto::data_dir().join("welcomed"), env!("CARGO_PKG_VERSION"));
+        let next = |label: &str| Item::new(label, "Enter", "welcome", vec![json!(step + 1)]);
+        let info = |label: &str, hint: &str| Item::new(label, hint, "welcome", vec![json!(step + 1)]);
+        let (title, mut items) = match step {
+            1 => ("Bem-vindo ao Duck · 1/3 · o terminal que acompanha seus agentes", vec![
+                next("Próximo →"),
+                info("Fechar a janela não mata nada", "shells e agentes continuam e voltam ao abrir"),
+                info("Ctrl+Shift+P: a paleta", "comandos, abas, sessões, histórico e arquivos"),
+                info("Ctrl+Shift+1 a 4: os menus", "orquestração, extensões, janela e configuração"),
+            ]),
+            2 => ("Agentes · 2/3", vec![
+                next("Próximo →"),
+                info("Na aba: ◉ trabalhando · ▲ esperando você · ✓ pronto", "Claude Code, Codex, Gemini, Kiro…"),
+                info("Aprovar ou negar pelo aviso no canto", "sem trocar de aba (Ctrl+Shift+J: avisos)"),
+                info("Ctrl+Shift+N: agente novo", "numa worktree própria, com branch e porta"),
+                info("Ctrl+Shift+D: revisar o que o agente mudou", "comente linhas e mande de uma vez"),
+            ]),
+            _ => ("Mais · 3/3", vec![
+                Item::new("Começar", "Enter", "welcome_done", vec![]),
+                Item::new("Ctrl+clique no +: aba de administrador", "no Windows, janela como Administrador", "welcome_done", vec![]),
+                Item::new("Imagens no terminal", "icat, chafa, img2sixel e imgcat no pane", "welcome_done", vec![]),
+                Item::new("duck doctor", "confere instalação, hooks e integração", "welcome_done", vec![]),
+            ]),
+        };
+        if step < 3 { items.push(Item::new("Pular a apresentação", "Esc", "welcome_done", vec![])); }
+        self.overlay = Some(Overlay::list(title, items));
+    }
+
     /// Aba de administrador. No Windows um processo nao elevado nao abre um
     /// shell elevado no proprio pty: como no Windows Terminal, sobe outra
     /// janela do Duck como Administrador (UAC), com server e sessoes proprios.
@@ -3376,7 +3412,10 @@ impl ApplicationHandler<UserEv> for Gui {
             window.set_visible(true);
             if maximize { window.set_maximized(true); }
         }
-        if !self.quick { self.splash = Some(Instant::now()); }
+        if !self.quick {
+            self.splash = Some(Instant::now());
+            self.welcome_due = !crate::proto::data_dir().join("welcomed").exists();
+        }
         apply_backdrop(&window, &self.cfg.backdrop);
         self.light = self.cfg.theme_light.is_some() && window.theme() == Some(winit::window::Theme::Light);
         let r = Renderer::new(window.clone(), &self.cfg.font_family, &self.cfg.font_dirs, self.cfg.font_size, self.cfg.line_height, transparent, &self.cfg.gpu_backend);

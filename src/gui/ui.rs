@@ -325,6 +325,10 @@ impl Gui {
     pub(super) fn draw(&mut self) {
         if self.r.is_none() { return; }
         self.fetch_images();
+        if self.welcome_due && self.splash.is_none() && self.overlay.is_none() {
+            self.welcome_due = false;
+            self.builtin("welcome", &[json!(1)]);
+        }
         // Limite de FPS (bateria): adia o desenho em vez de pular.
         if self.cfg.max_fps > 0 {
             let min = Duration::from_secs_f64(1.0 / self.cfg.max_fps as f64);
