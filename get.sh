@@ -16,6 +16,8 @@ set -eu
 repo="${DUCK_REPO:-herlondf/duck}"
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64|Linux-amd64) name=duck-linux-x86_64 ;;
+  Linux-aarch64|Linux-arm64) name=duck-linux-arm64 ;;
+  Darwin-arm64) name=duck-macos-arm64 ;;
   *)
     echo "Ainda nao ha pacote pronto para $(uname -s) $(uname -m). Compile do codigo: https://github.com/$repo#install" >&2
     echo "No prebuilt package for $(uname -s) $(uname -m) yet. Build from source: https://github.com/$repo#install" >&2
@@ -29,7 +31,9 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 echo "Baixando / downloading $base/$name.tar.gz"
 curl -fsSL -o "$tmp/$name.tar.gz" "$base/$name.tar.gz"
 curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
-(cd "$tmp" && grep "  $name.tar.gz\$" SHA256SUMS | sha256sum -c --quiet -) || {
+# sha256sum no Linux; no macOS o shasum (perl) e o que sempre existe.
+if command -v sha256sum >/dev/null 2>&1; then sum="sha256sum"; else sum="shasum -a 256"; fi
+(cd "$tmp" && grep "  $name.tar.gz\$" SHA256SUMS | $sum -c - >/dev/null) || {
   echo "Checksum nao confere / checksum mismatch: $name.tar.gz" >&2; exit 1; }
 # Assinatura do SHA256SUMS pela chave dos releases (desde a 0.7.1). O ultimo
 # release tem que estar assinado; uma versao antiga pedida em DUCK_VERSION pode
