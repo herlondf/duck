@@ -336,6 +336,8 @@ if [ "$hooks" = 1 ]; then
     plist="$plist $(home_rel "$d")"
   done
   done_item "$(say "hooks do Claude Code:$plist" "Claude Code hooks:$plist")"
+  # Codex, Gemini CLI e Kiro CLI, se instalados (so mexe nos que existem).
+  "$bin/duck" install --agent-hooks
 fi
 if [ "$status" = 1 ]; then
   # So onde nao ha statusline (a sua fica) ou troca a do proprio Duck.

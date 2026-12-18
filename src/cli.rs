@@ -68,29 +68,49 @@ pub fn run(args: &[String]) -> i32 {
 /// Hook do Claude Code (`duck hook` em settings.json, todos os eventos).
 /// Le o JSON do evento no stdin e informa o estado do pane. Nunca falha: um
 /// hook que da erro atrapalharia o agente.
-pub fn hook() -> i32 {
+/// Agentes com hooks: o nome que vai no `duck hook <agente>` e o do processo
+/// (o mesmo da lista `agents` da config, que o Duck usa para retomar).
+const HOOK_AGENTS: [(&str, &str); 4] = [("claude", "claude"), ("codex", "codex"), ("gemini", "gemini"), ("kiro", "kiro-cli")];
+
+/// Estado do agente por evento de hook. Os quatro mandam JSON com
+/// `hook_event_name` na entrada; os nomes mudam um pouco (o Gemini chama o
+/// turno de BeforeAgent/AfterAgent, o Kiro antigo usa camelCase).
+fn hook_event_state(agent: &str, ev: &Value) -> Option<&'static str> {
+    let name = ev["hook_event_name"].as_str().unwrap_or("").to_ascii_lowercase();
+    Some(match name.as_str() {
+        "sessionstart" | "agentspawn" => "idle",
+        "userpromptsubmit" | "pretooluse" | "posttooluse" | "beforeagent" | "beforetool" | "aftertool" => "working",
+        "permissionrequest" => "blocked",
+        // Claude: "waiting for your input" (idle_prompt) tambem e Notification,
+        // mas ele esta parado, nao pedindo nada: como blocked, os recados da
+        // fila nunca eram entregues. Gemini: so ToolPermission e pedido.
+        "notification" if agent == "gemini" => if ev["notification_type"] == "ToolPermission" { "blocked" } else { return None },
+        "notification" if notification_idle(ev) => "idle",
+        "notification" => "blocked",
+        "stop" | "afteragent" => "done",
+        "sessionend" => "none",
+        _ => return None,
+    })
+}
+
+/// `duck hook [codex|gemini|kiro]` (sem nome: Claude Code).
+pub fn hook(args: &[String]) -> i32 {
+    let agent = args.first().map(|a| a.as_str()).unwrap_or("claude");
+    let Some(&(agent, proc_name)) = HOOK_AGENTS.iter().find(|a| a.0 == agent) else { return 0 };
+    // Gemini le a saida como JSON: vazio ou texto vira aviso na tela dele.
+    if agent == "gemini" { println!("{{}}"); }
     let Some(pane) = crate::proto::env("PANE") else { return 0 };
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
     let name = ev["hook_event_name"].as_str().unwrap_or("");
-    let state = match name {
-        "SessionStart" => "idle",
-        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => "working",
-        // "Claude is waiting for your input" (idle_prompt) tambem e Notification,
-        // mas ele esta parado, nao pedindo nada: como blocked, os recados da
-        // fila nunca eram entregues.
-        "Notification" if notification_idle(&ev) => "idle",
-        "Notification" | "PermissionRequest" => "blocked",
-        "Stop" => "done",
-        "SessionEnd" => "none",
-        _ => return 0,
-    };
+    let Some(state) = hook_event_state(agent, &ev) else { return 0 };
+    let claude = agent == "claude";
     let mut req = json!({
         "cmd": "set-state", "pane": pane.parse::<u64>().unwrap_or(0), "state": state,
-        "agent": "claude", "source": "hook",
+        "agent": proc_name, "source": "hook",
         "session": ev["session_id"], "cwd": ev["cwd"],
-        "config_dir": std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default(),
+        "config_dir": if claude { std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default() } else { String::new() },
     });
     // Rodando no WSL (duck.exe pelo interop): de qual distro.
     // O perfil so vale com caminho do Linux (o do Windows vem herdado do pwsh).
@@ -100,10 +120,11 @@ pub fn hook() -> i32 {
     }
     req["event"] = json!(name);
     if state == "blocked" { if let Some(t) = ask_text(&ev) { req["msg"] = json!(t); } }
-    if name == "UserPromptSubmit" {
+    if matches!(name, "UserPromptSubmit" | "BeforeAgent") {
         if let Some(p) = ev["prompt"].as_str() { req["prompt"] = json!(p.chars().take(400).collect::<String>()); }
     }
-    if let Some(path) = ev["transcript_path"].as_str() {
+    // Transcript: so o formato do Claude Code e conhecido.
+    if let Some(path) = ev["transcript_path"].as_str().filter(|_| claude) {
         if let Some(t) = context_tokens(path) { req["context_tokens"] = json!(t); }
         // Passo do plano em andamento (previa da aba).
         if matches!(ev["tool_name"].as_str().unwrap_or(""), "TaskCreate" | "TaskUpdate" | "TodoWrite") {
@@ -241,6 +262,9 @@ pub fn install(args: &[String]) -> i32 {
     if let Some(i) = args.iter().position(|a| a == "--hooks") {
         let Some(path) = args.get(i + 1) else { eprintln!("uso: duck install --hooks <settings.json>"); return 2 };
         return install_hooks(path, &exe.to_string_lossy());
+    }
+    if args.iter().any(|a| a == "--agent-hooks") {
+        return install_agent_hooks(&exe.to_string_lossy());
     }
     if let Some(i) = args.iter().position(|a| a == "--statusline") {
         let Some(path) = args.get(i + 1) else { eprintln!("uso: duck install --statusline <settings.json>"); return 2 };
@@ -419,9 +443,173 @@ fn install_hooks(path: &str, exe: &str) -> i32 {
     }
 }
 
+/// Hooks do Duck nos outros agentes: (agente, arquivo, eventos).
+/// Codex: ~/.codex/hooks.json, mesmo formato do Claude. Gemini: o "hooks" do
+/// ~/.gemini/settings.json (timeout em ms). Kiro (CLI V3): um arquivo so
+/// nosso em ~/.kiro/hooks/, lista de {name, trigger, action}.
+fn agent_hook_files() -> Vec<(&'static str, std::path::PathBuf, &'static [&'static str])> {
+    let h = crate::config::home();
+    let codex = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| h.join(".codex"));
+    vec![
+        ("codex", codex.join("hooks.json"), &["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "SessionEnd"]),
+        ("gemini", h.join(".gemini").join("settings.json"), &["SessionStart", "BeforeAgent", "BeforeTool", "AfterTool", "Notification", "AfterAgent", "SessionEnd"]),
+        ("kiro", h.join(".kiro").join("hooks").join("duck.json"), &["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "SessionEnd"]),
+    ]
+}
+
+/// `"<duck>" hook <agente>`: sem aspas quando o caminho nao tem espaco, que
+/// assim roda igual em sh, cmd e PowerShell (cada agente usa um shell).
+fn agent_hook_cmd(exe: &str, agent: &str) -> String {
+    let exe = exe.replace('\\', "/");
+    if exe.contains(' ') { format!("\"{exe}\" hook {agent}") } else { format!("{exe} hook {agent}") }
+}
+
+fn is_agent_hook(cmd: &str, agent: &str) -> bool {
+    cmd.trim().strip_suffix(&format!(" hook {agent}")).is_some_and(|p| prog_base(p) == "duck")
+}
+
+/// Poe o hook do Duck no JSON de um agente. Devolve se mudou algo.
+fn apply_agent_hooks(agent: &str, v: &mut Value, exe: &str, events: &[&str]) -> Result<bool, String> {
+    if !v.is_object() { return Err("o arquivo nao e um objeto JSON".into()); }
+    let before = v.clone();
+    let cmd = agent_hook_cmd(exe, agent);
+    if agent == "kiro" {
+        let mut hooks: Vec<Value> = v["hooks"].as_array().cloned().unwrap_or_default();
+        hooks.retain(|h| !is_agent_hook(h["action"]["command"].as_str().unwrap_or(""), agent));
+        for ev in events {
+            let mut h = json!({"name": format!("duck-{}", ev.to_lowercase()), "trigger": ev, "action": {"type": "command", "command": cmd}, "timeout": 5});
+            if ev.ends_with("ToolUse") || *ev == "PermissionRequest" { h["matcher"] = json!("*"); }
+            hooks.push(h);
+        }
+        v["version"] = json!("v1");
+        v["hooks"] = json!(hooks);
+        return Ok(*v != before);
+    }
+    let want = if agent == "gemini" { json!({"name": "duck", "type": "command", "command": cmd, "timeout": 5000}) }
+        else { json!({"type": "command", "command": cmd, "timeout": 5}) };
+    let hooks = v.as_object_mut().unwrap().entry("hooks").or_insert(json!({}));
+    let Some(hooks) = hooks.as_object_mut() else { return Err("\"hooks\" nao e um objeto".into()) };
+    for ev in events {
+        let list = hooks.entry(*ev).or_insert(json!([]));
+        let Some(groups) = list.as_array_mut() else { return Err(format!("hooks.{ev} nao e uma lista")) };
+        let mut placed = false;
+        for g in groups.iter_mut() {
+            let Some(hs) = g.get_mut("hooks").and_then(|h| h.as_array_mut()) else { continue };
+            let mut out = Vec::with_capacity(hs.len());
+            for h in hs.drain(..) {
+                if !is_agent_hook(h["command"].as_str().unwrap_or(""), agent) { out.push(h); }
+                else if !placed { out.push(want.clone()); placed = true; }
+            }
+            *hs = out;
+        }
+        groups.retain(|g| g.get("hooks").and_then(|h| h.as_array()).is_none_or(|h| !h.is_empty()));
+        if !placed { groups.push(json!({"hooks": [want.clone()]})); }
+    }
+    Ok(*v != before)
+}
+
+/// Os hooks do Duck estao no arquivo do agente?
+fn agent_hooks_present(agent: &str, v: &Value) -> bool {
+    if agent == "kiro" { return v["hooks"].as_array().into_iter().flatten().any(|h| is_agent_hook(h["action"]["command"].as_str().unwrap_or(""), agent)); }
+    v["hooks"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|l| l.as_array()).flatten()
+        .filter_map(|g| g["hooks"].as_array()).flatten().any(|h| is_agent_hook(h["command"].as_str().unwrap_or(""), agent))
+}
+
+/// Para o `duck doctor`: (agente, arquivo, ok) de cada agente instalado
+/// (a pasta dele existe).
+pub fn agent_hooks_state() -> Vec<(&'static str, std::path::PathBuf, bool)> {
+    agent_hook_files().into_iter().filter(|(a, f, _)| agent_dir(a, f).is_dir()).map(|(a, f, _)| {
+        let ok = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|v| agent_hooks_present(a, &v));
+        (a, f, ok)
+    }).collect()
+}
+
+/// Pasta do agente (~/.codex, ~/.gemini, ~/.kiro): sem ela o agente nao esta instalado.
+fn agent_dir(agent: &str, file: &std::path::Path) -> std::path::PathBuf {
+    let d = file.parent().unwrap_or(file);
+    if agent == "kiro" { d.parent().unwrap_or(d).to_path_buf() } else { d.to_path_buf() }
+}
+
+/// `duck install --agent-hooks`: hooks do Duck no Codex, no Gemini CLI e no
+/// Kiro CLI que estiverem instalados. Os de terceiros ficam.
+fn install_agent_hooks(exe: &str) -> i32 {
+    let mut rc = 0;
+    let mut any = false;
+    for (agent, file, events) in agent_hook_files() {
+        if !agent_dir(agent, &file).is_dir() { continue; }
+        any = true;
+        let raw = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut v: Value = if raw.trim().is_empty() { json!({}) } else {
+            match serde_json::from_str(&raw) { Ok(v) => v, Err(e) => { eprintln!("{}: {e}", file.display()); rc = 1; continue } }
+        };
+        match apply_agent_hooks(agent, &mut v, exe, events) {
+            Ok(false) => println!("{agent}: hooks do Duck ja estavam em {}", file.display()),
+            Ok(true) => {
+                if let Some(d) = file.parent() { let _ = std::fs::create_dir_all(d); }
+                if !raw.is_empty() { let _ = std::fs::write(format!("{}.bak-duck", file.display()), &raw); }
+                match std::fs::write(&file, serde_json::to_string_pretty(&v).unwrap()) {
+                    Ok(_) => {
+                        println!("{agent}: hooks do Duck instalados em {}", file.display());
+                        if agent == "codex" { println!("    o Codex pede para confiar nos hooks novos uma vez: /hooks dentro dele"); }
+                    }
+                    Err(e) => { eprintln!("{}: {e}", file.display()); rc = 1; }
+                }
+            }
+            Err(e) => { eprintln!("{}: {e}", file.display()); rc = 1; }
+        }
+    }
+    if !any { println!("nenhum outro agente instalado (~/.codex, ~/.gemini, ~/.kiro)"); }
+    rc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eventos_dos_quatro_agentes() {
+        let st = |a: &str, ev: Value| hook_event_state(a, &ev);
+        // Codex e Kiro: PermissionRequest e o pedido de aprovacao.
+        assert_eq!(st("codex", json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash"})), Some("blocked"));
+        assert_eq!(st("codex", json!({"hook_event_name": "Stop"})), Some("done"));
+        assert_eq!(st("kiro", json!({"hook_event_name": "agentSpawn"})), Some("idle"));
+        assert_eq!(st("kiro", json!({"hook_event_name": "PostToolUse"})), Some("working"));
+        // Gemini: turno e BeforeAgent/AfterAgent; Notification so ToolPermission.
+        assert_eq!(st("gemini", json!({"hook_event_name": "BeforeAgent"})), Some("working"));
+        assert_eq!(st("gemini", json!({"hook_event_name": "AfterAgent"})), Some("done"));
+        assert_eq!(st("gemini", json!({"hook_event_name": "Notification", "notification_type": "ToolPermission"})), Some("blocked"));
+        assert_eq!(st("gemini", json!({"hook_event_name": "Notification", "notification_type": "Outra"})), None);
+        assert_eq!(st("gemini", json!({"hook_event_name": "AfterModel"})), None);
+        // Claude segue igual.
+        assert_eq!(st("claude", json!({"hook_event_name": "Notification", "notification_type": "idle_prompt"})), Some("idle"));
+        assert_eq!(st("claude", json!({"hook_event_name": "PermissionRequest"})), Some("blocked"));
+    }
+
+    #[test]
+    fn hooks_dos_agentes_preservam_os_de_terceiros() {
+        let exe = "/home/u/.local/bin/duck";
+        // Codex/Gemini: formato do Claude; o de terceiros fica, o nosso entra uma vez.
+        let mut v = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "notify-send oi"}]}]}});
+        assert!(apply_agent_hooks("codex", &mut v, exe, &["Stop", "PermissionRequest"]).unwrap());
+        assert_eq!(v["model"], "x");
+        let stop = v["hooks"]["Stop"].to_string();
+        assert!(stop.contains("notify-send oi") && stop.contains("/home/u/.local/bin/duck hook codex"));
+        assert!(!apply_agent_hooks("codex", &mut v, exe, &["Stop", "PermissionRequest"]).unwrap(), "idempotente");
+        assert!(agent_hooks_present("codex", &v));
+        assert!(!agent_hooks_present("gemini", &v));
+        let mut g = json!({});
+        apply_agent_hooks("gemini", &mut g, "C:/Program Files/duck/duck.exe", &["AfterAgent"]).unwrap();
+        assert_eq!(g["hooks"]["AfterAgent"][0]["hooks"][0]["command"], "\"C:/Program Files/duck/duck.exe\" hook gemini");
+        assert_eq!(g["hooks"]["AfterAgent"][0]["hooks"][0]["timeout"], 5000);
+        // Kiro: lista com trigger; reinstalar nao duplica.
+        let mut k = json!({"hooks": [{"name": "lint", "trigger": "Stop", "action": {"type": "command", "command": "npm run lint"}}]});
+        apply_agent_hooks("kiro", &mut k, exe, &["Stop", "PreToolUse"]).unwrap();
+        apply_agent_hooks("kiro", &mut k, exe, &["Stop", "PreToolUse"]).unwrap();
+        let hs = k["hooks"].as_array().unwrap();
+        assert_eq!(hs.len(), 3);
+        assert_eq!(k["version"], "v1");
+        assert!(hs.iter().any(|h| h["trigger"] == "PreToolUse" && h["matcher"] == "*"));
+    }
 
     #[test]
     fn notification_idle_nao_e_bloqueio() {
@@ -557,6 +745,11 @@ pub fn doctor() -> i32 {
             crate::setup::StatusState::Other => println!("-- statusline sua em ~/{name} (Uso do Claude: chame `duck statusline` de dentro dela)"),
             crate::setup::StatusState::Missing => println!("-- sem statusline em ~/{name}: duck install --statusline \"{}\"", settings.display()),
         }
+    }
+    // Codex, Gemini CLI e Kiro CLI instalados: estado exato pelos hooks deles.
+    for (agent, file, ok_) in agent_hooks_state() {
+        if ok_ { println!("ok hooks do Duck no {agent} ({})", file.display()); }
+        else { println!("!! hooks do Duck faltando no {agent} (estado pela tela, aproximado): duck install --agent-hooks"); }
     }
     let script = crate::proto::data_dir().join("shell").join("duck.sh");
     if cfg!(windows) {

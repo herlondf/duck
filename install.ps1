@@ -185,6 +185,8 @@ Copy-Item "$root\extensions\claude-usage\statusline.ps1" "$bin\duck-statusline.p
 # Todo perfil, mesmo sem settings.json ainda (perfil novo): o duck cria o arquivo.
 if ($ClaudeHooks) {
   foreach ($p in $profiles) { & $exe install --hooks (Join-Path $p 'settings.json') }
+  # Codex, Gemini CLI e Kiro CLI, se instalados (so mexe nos que existem).
+  & $exe install --agent-hooks
   $summary.Add((T 'hooks do Claude Code: ' 'Claude Code hooks: ') + (($profiles | ForEach-Object { Home-Rel $_ }) -join ' '))
 }
 # Statusline do Duck (uso de 5h/7d para a extensao Uso do Claude e as

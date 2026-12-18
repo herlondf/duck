@@ -567,6 +567,7 @@ mod tests {
     }
 
     /// Release de mentira em file:// assinado pela chave de TESTE do sshsig.
+    #[cfg(unix)]
     fn fake_release(dir: &Path, pkg: &[u8], sums: &str, sig: Option<&str>) -> String {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("pkg.bin"), pkg).unwrap();
@@ -575,8 +576,11 @@ mod tests {
         format!("file://{}", dir.display())
     }
 
+    #[cfg(unix)]
     const TEST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEe582rBMAEd4/Asnyx7ko5i53NcRTqtKTCfiKmjyahF test";
+    #[cfg(unix)]
     const SUMS: &str = "957cd7f69dd2d4e3ca7b34fe699a1b67fe3cd21b10cd2bb31be130624386b350  pkg.bin\n";
+    #[cfg(unix)]
     const SIG: &str = "-----BEGIN SSH SIGNATURE-----
 U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgR7nzasEwAR3j8CyfLHuSjmLnc1
 xFOq0pMJ+IqaPJqEUAAAAMZHVjay1yZWxlYXNlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3Nz

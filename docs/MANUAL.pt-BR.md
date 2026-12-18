@@ -375,6 +375,19 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
 
    O hook também guarda o `session_id` (para o checkpoint) e os tokens de
    contexto da última resposta, que aparecem no painel.
+
+   **Codex, Gemini CLI e Kiro CLI** também têm hooks:
+   `duck install --agent-hooks` instala nos que estiverem na máquina (o
+   instalador do Duck já roda junto com os hooks do Claude). Fica em
+   `~/.codex/hooks.json`, no `hooks` do `~/.gemini/settings.json` e em
+   `~/.kiro/hooks/duck.json`; os seus hooks continuam lá.
+   - Pedido de aprovação → `blocked`: `PermissionRequest` (Codex e Kiro),
+     `Notification` do tipo `ToolPermission` (Gemini);
+   - fim do turno → `done`: `Stop` (Codex e Kiro), `AfterAgent` (Gemini).
+   - O Codex pede para confiar nos hooks novos uma vez: `/hooks` dentro dele.
+   - Ao restaurar, cada um volta pela sessão dele: `codex resume <id>`,
+     `gemini --resume <id>`, `kiro-cli chat --resume`.
+   - `duck doctor` mostra se os hooks estão em cada agente instalado.
 2. **Automático** (qualquer agente, inclusive no WSL): processo do pane ou
    spinner no título. O estado vem da tela: prompt de permissão → `blocked`,
    saída recente → `working`.

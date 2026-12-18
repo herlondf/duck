@@ -4241,6 +4241,13 @@ fn wsl_domain(domains: &[config::Domain], distro: &str) -> Option<String> {
 /// depois que o agente sai).
 fn resume_line(domain_cmd: &[String], a: &Agent, extra: &str) -> Option<String> {
     let session = a.session.as_ref()?;
+    // Os outros agentes (pelos hooks deles): cada um retoma de um jeito.
+    match a.name.as_str() {
+        "codex" => return Some(format!("codex resume {session}\r")),
+        "gemini" => return Some(format!("gemini --resume {session}\r")),
+        "kiro-cli" => return Some("kiro-cli chat --resume\r".into()),
+        _ => {}
+    }
     let bin = if a.name.is_empty() { "claude" } else { &a.name };
     // Opcoes da config (ex.: --dangerously-skip-permissions) voltam junto.
     let session = &if extra.trim().is_empty() { session.clone() } else { format!("{session} {}", extra.trim()) };
@@ -4993,6 +5000,11 @@ mod tests {
         assert_eq!(resume_line(&[], &ag, "").unwrap(), format!("{env}claude --resume abc\r"));
         let wsl = vec!["wsl.exe".to_string()];
         assert_eq!(resume_line(&wsl, &ag, "").unwrap(), "CLAUDE_CONFIG_DIR='C:/p' claude --resume abc\r");
+        // Os outros agentes: cada um retoma do seu jeito, sem as opcoes do Claude.
+        let other = |name: &str| Agent { name: name.into(), session: Some("s1".into()), ..Default::default() };
+        assert_eq!(resume_line(&[], &other("codex"), "--dangerously-skip-permissions").unwrap(), "codex resume s1\r");
+        assert_eq!(resume_line(&[], &other("gemini"), "").unwrap(), "gemini --resume s1\r");
+        assert_eq!(resume_line(&[], &other("kiro-cli"), "").unwrap(), "kiro-cli chat --resume\r");
         let doms = vec![config::Domain { name: "Linux".into(), cmd: ["wsl.exe", "-d", "Ubuntu", "--cd", "~"].map(String::from).to_vec(), background: None, tab_color: None, reconnect: false }];
         assert_eq!(wsl_domain(&doms, "ubuntu").as_deref(), Some("Linux"));
         assert_eq!(wsl_domain(&doms, "Debian"), None);
