@@ -970,7 +970,9 @@ fn later_loop() {
     let mut g = LATER.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let now = Instant::now();
-        if let Some(i) = g.iter().position(|(t, _)| *t <= now) {
+        // A de prazo mais antigo primeiro: acordando atrasado (maquina
+        // carregada) varias venceram, e a ordem da lista nao e a do prazo.
+        if let Some(i) = g.iter().enumerate().filter(|(_, (t, _))| *t <= now).min_by_key(|(_, (t, _))| *t).map(|(i, _)| i) {
             let (_, f) = g.swap_remove(i);
             drop(g);
             f();
@@ -5330,6 +5332,20 @@ mod tests {
             let tx = tx.clone();
             later(Duration::from_millis(ms), move || { let _ = tx.send(n); });
         }
+        let got: Vec<i32> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap()).collect();
+        assert_eq!(got, vec![1, 2, 3]);
+        // Atrasado: a thread so ve as tarefas depois que todas venceram
+        // (o que acontecia no runner do macOS). Ainda na ordem do prazo.
+        let (tx, rx) = channel();
+        let now = Instant::now();
+        {
+            let mut g = LATER.lock().unwrap();
+            for (back, n) in [(10u64, 2), (30, 1), (5, 3)] {
+                let tx = tx.clone();
+                g.push((now - Duration::from_millis(back), Box::new(move || { let _ = tx.send(n); })));
+            }
+        }
+        LATER_CV.notify_one();
         let got: Vec<i32> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap()).collect();
         assert_eq!(got, vec![1, 2, 3]);
     }
