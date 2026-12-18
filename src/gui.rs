@@ -88,6 +88,8 @@ struct PaneView {
     #[serde(default)] mouse_motion: bool,
     cursor: Option<(u16, i32, String)>,
     #[serde(default)] lines: Option<Vec<Vec<Run>>>,
+    /// Imagens visiveis: (id, linha do topo, coluna, colunas, linhas, w px, h px).
+    #[serde(default)] images: Option<Vec<(u32, i64, u16, u16, u16, u32, u32)>>,
     /// Frame por diferenca: so as linhas que mudaram.
     #[serde(default)] rows: Option<HashMap<String, Vec<Run>>>,
     /// Quantas linhas a tela subiu antes de aplicar `rows` (saida rolando).
@@ -529,6 +531,8 @@ pub struct Gui {
     // ---- UI/UX (src/gui/ui.rs)
     /// Botoes e alvos desenhados no ultimo quadro (clique resolve aqui).
     hits: Vec<Hit>,
+    /// Imagens do terminal que o server nao entregou (nao pede de novo).
+    img_failed: HashSet<u64>,
     tab_rects: Vec<(f32, f32, usize)>,
     /// (y, altura) da linha de abas.
     tab_row: (f32, f32),
@@ -675,7 +679,7 @@ impl Gui {
             last_draw: Instant::now(), redraw_at: None, quick, quick_visible: !quick, plugins: Vec::new(),
             grid: None, graph: None, review: Vec::new(), hist_cache: (Instant::now() - Duration::from_secs(60), Vec::new()), ghost: None,
             branches: HashMap::new(),
-            hits: vec![], tab_rects: vec![], tab_row: (0.0, 0.0), sidebar_collapsed: false, focus_mode: false, agent_panel: None,
+            hits: vec![], img_failed: HashSet::new(), tab_rects: vec![], tab_row: (0.0, 0.0), sidebar_collapsed: false, focus_mode: false, agent_panel: None,
             rect_anim: HashMap::new(), prev_rects: HashMap::new(), ghosts: vec![], anim_tab_key: String::new(),
             ws_anim: None, cursor_anim: None, cursor_shown: [0.0, 0.0], last_key: Instant::now(), dead: None, tab_hover: None, tab_preview: None,
             tab_drag: None, badge_drag: None, badge_rects: vec![], badge_row: (0.0, 0.0), shortcuts: vec![], menus: vec![], ext_order: vec![], div_drag: None, title_click: Instant::now() - Duration::from_secs(5), resize_edge: None,

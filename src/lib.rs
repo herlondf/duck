@@ -18,6 +18,7 @@
 pub mod cli;
 pub mod config;
 pub mod ext;
+pub mod gfx;
 pub mod gui;
 pub mod guard;
 #[cfg(target_os = "linux")]

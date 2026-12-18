@@ -37,6 +37,9 @@ fazendo.
   agente; a resposta volta para o pane que pediu. Conexão cifrada direto
   entre os Duck (rede local, VMs, Tailscale) ou por um relay próprio fora da
   rede; também lista os agentes do outro lado, manda arquivos e tem diagnóstico.
+- **Imagens no terminal.** Protocolo do kitty, sixel e o `imgcat` do iTerm2:
+  `kitten icat`, `chafa`, `img2sixel`, `yazi` e gráficos de ferramentas de
+  dados aparecem dentro do pane e andam com o texto.
 - **Blocos de comando.** Com a shell integration (OSC 133), cada comando vira
   um cartão com exit code e duração, botões de copiar, re-executar, recolher e
   fixar, e um minimapa que marca as falhas.

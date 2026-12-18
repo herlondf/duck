@@ -238,7 +238,7 @@ impl Gui {
         let cols = ((r.width() - c.left - c.right - 2.0 * c.margin) / r.cell_w).floor().max(2.0) as u64;
         let rows = ((r.height() - c.top - c.bottom - 2.0 * c.margin) / r.cell_h).floor().max(2.0) as u64;
         self.origin = self.grid_origin();
-        self.cmd(json!({"cmd": "resize", "cols": cols, "rows": rows}));
+        self.cmd(json!({"cmd": "resize", "cols": cols, "rows": rows, "cell_w": r.cell_w, "cell_h": r.cell_h}));
     }
 
     /// Pane sob o ponto (em pixels), incluindo a linha do cabecalho.
@@ -301,8 +301,30 @@ impl Gui {
         }
     }
 
+    /// Imagens do terminal que apareceram no frame e ainda nao estao na GPU:
+    /// pede os bytes ao server (uma vez) e sobe a textura.
+    fn fetch_images(&mut self) {
+        let Some(r) = &self.r else { return };
+        let want: Vec<(u64, u64, u32)> = self.frame.panes.iter().flat_map(|p| {
+            p.images.iter().flatten().map(move |im| (p.id << 32 | im.0 as u64, p.id, im.0))
+        }).filter(|(k, _, _)| !r.has_image(*k) && !self.img_failed.contains(k)).collect();
+        for (key, pane, id) in want {
+            let got = self.call(json!({"cmd": "image", "pane": pane, "id": id})).ok().and_then(|v| {
+                use base64::Engine;
+                let png = base64::engine::general_purpose::STANDARD.decode(v["png"].as_str()?).ok()?;
+                let img = image::load_from_memory(&png).ok()?.to_rgba8();
+                Some((img.width(), img.height(), img.into_raw()))
+            });
+            match (got, self.r.as_mut()) {
+                (Some((w, h, rgba)), Some(r)) => r.upload_image(key, w, h, &rgba),
+                _ => { self.img_failed.insert(key); }
+            }
+        }
+    }
+
     pub(super) fn draw(&mut self) {
         if self.r.is_none() { return; }
+        self.fetch_images();
         // Limite de FPS (bateria): adia o desenho em vez de pular.
         if self.cfg.max_fps > 0 {
             let min = Duration::from_secs_f64(1.0 / self.cfg.max_fps as f64);
@@ -465,6 +487,17 @@ impl Gui {
                 else { shown = lerp4(a.0, a.1, ease(k)); if a.3 { veil = 1.0 - ease(k); } animating = true; }
             }
             let layer = if p.floating { &mut flt } else { &mut base };
+            // Imagens do terminal: no espaco reservado (colunas x linhas),
+            // mantendo a proporcao, cortadas no pane (topo pode estar acima).
+            for &(id, top, col, cols, rows, iw, ih) in p.images.iter().flatten() {
+                let (bw, bh) = (cols as f32 * cw, rows as f32 * ch);
+                let k = (bw / iw.max(1) as f32).min(bh / ih.max(1) as f32);
+                layer.images.push(crate::render::ImageQuad {
+                    key: p.id << 32 | id as u64,
+                    x: px + col as f32 * cw, y: py + top as f32 * ch, w: iw as f32 * k, h: ih as f32 * k,
+                    clip: [px, py, pw, ph],
+                });
+            }
             let pane_bg = domain_bg.get(&p.domain).copied().unwrap_or(theme.bg);
             let is_active = p.id == active;
             if ui.cards || p.floating {

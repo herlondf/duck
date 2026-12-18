@@ -60,8 +60,26 @@ pub struct TextItem {
     pub size: f32,
 }
 
+/// Imagem do terminal (kitty/sixel/iTerm2) ja enviada com `upload_image`:
+/// desenhada em (x, y, w, h), cortada em `clip` (x, y, w, h), entre os quads
+/// e o texto da camada.
+#[derive(Clone, Copy)]
+pub struct ImageQuad { pub key: u64, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub clip: [f32; 4] }
+
 #[derive(Default)]
-pub struct Layer { pub shapes: Vec<Shape>, pub quads: Vec<Quad>, pub texts: Vec<TextItem> }
+pub struct Layer { pub shapes: Vec<Shape>, pub quads: Vec<Quad>, pub texts: Vec<TextItem>, pub images: Vec<ImageQuad> }
+
+impl ImageQuad {
+    /// Retangulo e UV ja cortados pelo `clip`; None = nada visivel.
+    fn clipped(&self) -> Option<[f32; 8]> {
+        let (x0, y0) = (self.x.max(self.clip[0]), self.y.max(self.clip[1]));
+        let (x1, y1) = ((self.x + self.w).min(self.clip[0] + self.clip[2]), (self.y + self.h).min(self.clip[1] + self.clip[3]));
+        if x1 <= x0 || y1 <= y0 || self.w <= 0.0 || self.h <= 0.0 { return None; }
+        let u = |x: f32| (x - self.x) / self.w;
+        let v = |y: f32| (y - self.y) / self.h;
+        Some([x0, y0, x1 - x0, y1 - y0, u(x0), v(y0), u(x1), v(y1)])
+    }
+}
 
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -139,6 +157,87 @@ const TEX_FS_POST: &str = r#"
 fn scene(uv: vec2<f32>) -> vec4<f32> { return textureSample(tex, smp, uv); }
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> { return effect(i.uv, u.p.y, u.p.zw); }
 "#;
+
+/// Imagens do terminal: um quad por imagem (instancia: retangulo + UV), a
+/// textura de cada uma no seu bind group.
+const IMG_SHADER: &str = r#"
+struct S { size: vec4<f32> };
+@group(0) @binding(0) var<uniform> s: S;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) uv: vec4<f32>) -> VOut {
+    var c = array<vec2<f32>, 6>(vec2(0., 0.), vec2(1., 0.), vec2(0., 1.), vec2(0., 1.), vec2(1., 0.), vec2(1., 1.));
+    let k = c[vi];
+    let p = rect.xy + k * rect.zw;
+    var o: VOut;
+    o.pos = vec4(p.x / s.size.x * 2. - 1., 1. - p.y / s.size.y * 2., 0., 1.);
+    o.uv = mix(uv.xy, uv.zw, k);
+    return o;
+}
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, smp, i.uv);
+    return vec4(c.rgb * c.a, c.a);
+}
+"#;
+
+struct ImgPipe { pipeline: wgpu::RenderPipeline, bgl: wgpu::BindGroupLayout, uniform: wgpu::Buffer, sampler: wgpu::Sampler }
+
+impl ImgPipe {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> ImgPipe {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("imagens"), source: wgpu::ShaderSource::Wgsl(IMG_SHADER.into()) });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("imagens"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module, entry_point: Some("vs"), compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 32, step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module, entry_point: Some("fs"), compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
+        });
+        ImgPipe { pipeline, bgl, uniform, sampler }
+    }
+}
+
+/// Textura de uma imagem do terminal; `used` = ultimo quadro em que apareceu.
+struct ImgTex { bind: wgpu::BindGroup, used: u64 }
 
 struct Quads { pipeline: wgpu::RenderPipeline, uniform: wgpu::Buffer, bind: wgpu::BindGroup }
 
@@ -284,6 +383,9 @@ pub struct Renderer {
     glyph_cache: Cache,
     text: Vec<TextRenderer>,
     quads: Quads,
+    img_pipe: ImgPipe,
+    images: HashMap<u64, ImgTex>,
+    frames: u64,
     bg: Option<BgImage>,
     post: Option<Post>,
     cache: HashMap<u64, (Buffer, Vec<CustomGlyph>)>,
@@ -357,9 +459,10 @@ impl Renderer {
         let mut atlas = TextAtlas::new(&device, &queue, &cache, config.format);
         let text = (0..LAYERS).map(|_| TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None)).collect();
         let quads = Quads::new(&device, config.format);
+        let img_pipe = ImgPipe::new(&device, config.format);
         let scale = window.scale_factor() as f32;
         let mut r = Renderer {
-            window, surface, device, queue, config, swash: SwashCache::new(), viewport, atlas, glyph_cache: cache, text, quads,
+            window, surface, device, queue, config, swash: SwashCache::new(), viewport, atlas, glyph_cache: cache, text, quads, img_pipe, images: HashMap::new(), frames: 0,
             bg: None, post: None, cache: HashMap::new(), emoji: Emoji::default(), widths: HashMap::new(), family: family.into(), ui_family: String::new(),
             weight: 400, features: Vec::new(), font_px: 0.0, cell_w: 8.0, cell_h: 16.0,
             line_height, transparent, font_system, lost,
@@ -518,6 +621,42 @@ impl Renderer {
         Ok(())
     }
 
+    /// Ja tem a textura desta imagem do terminal?
+    pub fn has_image(&self, key: u64) -> bool { self.images.contains_key(&key) }
+
+    /// Sobe uma imagem do terminal (RGBA) para a GPU com a chave `key`.
+    pub fn upload_image(&mut self, key: u64, w: u32, h: u32, rgba: &[u8]) {
+        if w == 0 || h == 0 || rgba.len() != (w * h * 4) as usize { return; }
+        let max = self.device.limits().max_texture_dimension_2d;
+        let (rgba, w, h) = if w > max || h > max {
+            // Maior que a GPU aceita: reduz mantendo a proporcao.
+            let k = max as f32 / w.max(h) as f32;
+            let (nw, nh) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+            let Some(img) = image::RgbaImage::from_raw(w, h, rgba.to_vec()) else { return };
+            (image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle).into_raw(), nw, nh)
+        } else { (rgba.to_vec(), w, h) };
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("imagem"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) }, size,
+        );
+        let view = tex.create_view(&Default::default());
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &self.img_pipe.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.img_pipe.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.img_pipe.sampler) },
+            ],
+        });
+        self.images.insert(key, ImgTex { bind, used: self.frames });
+    }
+
     /// Shader de pos-processamento do usuario (WGSL com `fn effect(...)`).
     pub fn set_shader(&mut self, path: Option<&str>) -> Result<(), String> {
         self.post = None;
@@ -618,6 +757,27 @@ impl Renderer {
                 label: None, contents: bytemuck_f32(&data), usage: wgpu::BufferUsages::VERTEX,
             })));
         }
+        // Imagens do terminal: instancias ja cortadas; as que sairam da tela
+        // ha 600 quadros saem da GPU (voltam a ser pedidas se reaparecerem).
+        self.frames += 1;
+        let frames = self.frames;
+        let mut img_draws: Vec<(Option<wgpu::Buffer>, Vec<u64>)> = Vec::new();
+        for layer in layers.iter().take(LAYERS) {
+            let mut data: Vec<f32> = Vec::new();
+            let mut keys = Vec::new();
+            for im in &layer.images {
+                let Some(t) = self.images.get_mut(&im.key) else { continue };
+                let Some(v) = im.clipped() else { continue };
+                t.used = frames;
+                data.extend(v);
+                keys.push(im.key);
+            }
+            img_draws.push(((!data.is_empty()).then(|| self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None, contents: bytemuck_f32(&data), usage: wgpu::BufferUsages::VERTEX,
+            })), keys));
+        }
+        self.images.retain(|_, t| frames.saturating_sub(t.used) < 600);
+        self.queue.write_buffer(&self.img_pipe.uniform, 0, bytemuck_f32(&[w as f32, h as f32, 0.0, 0.0]));
         if let Some(bg) = &self.bg {
             // "cover": recorta a imagem para a proporcao da janela.
             let (ww, wh) = (w as f32, h as f32);
@@ -676,6 +836,14 @@ impl Renderer {
                     pass.set_vertex_buffer(0, buf.slice(..));
                     pass.draw(0..6, 0..(layer.shapes.len() + layer.quads.len()) as u32);
                 }
+                if let (Some(buf), keys) = &img_draws[li] {
+                    pass.set_pipeline(&self.img_pipe.pipeline);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    for (i, k) in keys.iter().enumerate() {
+                        pass.set_bind_group(0, &self.images[k].bind, &[]);
+                        pass.draw(0..6, i as u32..i as u32 + 1);
+                    }
+                }
                 let _ = self.text[li].render(&self.atlas, &self.viewport, &mut pass);
             }
         }
@@ -719,6 +887,16 @@ fn bytemuck_f32(v: &[f32]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imagem_cortada_pelo_pane() {
+        let im = ImageQuad { key: 1, x: 10.0, y: -10.0, w: 100.0, h: 40.0, clip: [0.0, 0.0, 60.0, 100.0] };
+        let v = im.clipped().unwrap();
+        // Corta 10 px em cima (topo acima do pane) e 50 px a direita.
+        assert_eq!(v, [10.0, 0.0, 50.0, 30.0, 0.0, 0.25, 0.5, 1.0]);
+        let fora = ImageQuad { y: 200.0, ..im };
+        assert!(fora.clipped().is_none());
+    }
 
     #[test]
     fn simbolos_de_emoji_viram_os_da_fonte() {

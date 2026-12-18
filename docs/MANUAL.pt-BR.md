@@ -250,6 +250,13 @@ Para compilar, precisa do Rust (`winget install Rustlang.Rustup`) e do MSVC Buil
 - **Gravação:** a paleta → "Gravar sessão" grava o pane em asciinema `.cast`
   (`%LOCALAPPDATA%\duck\recordings`). `duck play <arquivo> --speed 2`
   reproduz.
+- **Imagens no terminal:** o Duck entende o protocolo de gráficos do kitty
+  (`kitten icat`, `yazi`, `chafa -f kitty`), sixel (`img2sixel`, `chafa -f
+  sixel`, `lsix`) e o `imgcat` do iTerm2. A imagem anda com o texto: rola,
+  some com `clear` e sai quando o histórico descarta a linha. Por segurança, o
+  modo arquivo do kitty (`t=f`) só lê arquivos de imagem e responde o mesmo
+  erro para qualquer falha (um programa num servidor remoto não descobre quais
+  arquivos você tem).
 - **Popups:** `popups` na config (lazygit, git log, btop…) abrem num
   flutuante que some quando o comando sai.
 - **SSH resiliente:** domínio `{ ssh = 'usuario@host', session = 'duck' }`

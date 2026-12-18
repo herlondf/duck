@@ -121,7 +121,7 @@ Legenda: `[x]` pronto e testado · `[~]` pronto, teste parcial · `[ ]` a fazer.
 - [x] Modo cópia estilo vim (Ctrl+Shift+X)
 - [x] Benchmark contra o WezTerm (tabela acima)
 - [x] Instalador (`install.ps1`): build, PATH, config, atalho, boot e hooks opcionais
-- [ ] Imagens no terminal (sixel/kitty): o parser (alacritty_terminal) não suporta
+- [x] Imagens no terminal: protocolo do kitty (PNG, RGB/RGBA, zlib, pedaços, arquivo, consulta `a=q`, colocar por id, apagar), sixel e OSC 1337 do iTerm2 (`imgcat`). Um filtro na frente do parser; a imagem fica presa ao texto por uma marca na grade (rola, sai com `clear`, some no histórico cheio)
 - [ ] IME (entrada de idiomas asiáticos); as teclas mortas do ABNT2 funcionam
 
 ## Fase 7 — Ciclo da pesquisa ([PESQUISA.md](PESQUISA.md))

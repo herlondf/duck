@@ -201,7 +201,8 @@ struct Mark {
     dur_ms: Option<u64>,
 }
 
-enum Io { Data(Vec<u8>), Resize(u16, u16), Kill }
+/// Resize: colunas, linhas e o tamanho da celula em pixels (0 = desconhecido).
+enum Io { Data(Vec<u8>), Resize(u16, u16, u16, u16), Kill }
 
 /// Terminal do pane (grade + parser VT) com lock proprio: a saida de um pane
 /// e parseada sem segurar o Mux, e o frame de um pane nao espera o parse de
@@ -214,15 +215,36 @@ struct Vt {
     /// Sobe a cada acesso mutavel (saida, resize, rolagem): o cache de linhas
     /// do frame e o da tela do agente valem enquanto ele nao muda.
     gen: u64,
+    /// Imagens (kitty, sixel, iTerm2): o filtro na frente do parser.
+    gfx: crate::gfx::Gfx,
 }
 
 impl Vt {
+    fn new(term: Term<Listener>, parser: ansi::Processor) -> Vt { Vt { term, parser, gen: 0, gfx: crate::gfx::Gfx::new() } }
+
     /// Passa a saida pelo parser; devolve quantas linhas o historico perdeu (ESC[3J).
+    /// Imagem no meio: o espaco dela vai para a grade (ver crate::gfx).
     fn advance(&mut self, data: &[u8]) -> usize {
         let before = self.term.history_size();
-        self.parser.advance(&mut self.term, data);
+        match self.gfx.split(data) {
+            None => self.parser.advance(&mut self.term, data),
+            Some(pieces) => for piece in pieces {
+                match piece {
+                    crate::gfx::Piece::Text(t) => self.parser.advance(&mut self.term, &t),
+                    crate::gfx::Piece::Place(mut pl) => {
+                        let col = self.term.grid().cursor.point.column.0;
+                        self.gfx.fit(&mut pl, self.term.columns().saturating_sub(col) as u16);
+                        let seq = self.gfx.place_seq(&pl, col);
+                        self.parser.advance(&mut self.term, seq.as_bytes());
+                    }
+                }
+            },
+        }
         before.saturating_sub(self.term.history_size())
     }
+
+    /// Respostas do protocolo de imagens (OK/erro do kitty) a mandar ao app.
+    fn take_replies(&mut self) -> Vec<u8> { std::mem::take(&mut self.gfx.replies) }
 }
 
 /// Guard do Vt: leitura nao mexe no `gen`; qualquer `&mut` sobe ele.
@@ -346,8 +368,9 @@ impl Pane {
     }
     /// Passa a saida pelo parser vigiando o historico (ESC[3J o apaga).
     fn advance(&mut self, data: &[u8]) {
-        let lost = self.vt().advance(data);
+        let (lost, replies) = { let mut g = self.vt(); (g.advance(data), g.take_replies()) };
         if lost > 0 { self.history_shrank(lost); }
+        if !replies.is_empty() && Instant::now() >= self.mute_replies_until { self.write(&replies); }
     }
     fn vt(&self) -> VtGuard<'_> { lock_vt(&self.vt) }
 
@@ -444,6 +467,8 @@ pub struct Mux {
     workspaces: Vec<Workspace>,
     next: Id,
     size: (u16, u16),
+    /// Celula da janela em pixels (cmd resize).
+    cell: (f32, f32),
     clients: HashMap<String, ClientView>,
     cfg: Config,
     clipboard: (u64, String),
@@ -680,7 +705,7 @@ fn new_pane(srv: &Arc<Server>, m: &Mux, id: Id, io: Sender<Io>, pid: Option<u32>
         parser.advance(&mut term, b"\r\n\x1b[2m--- restaurado ---\x1b[0m\r\n");
     }
     let p = Pane {
-        vt: Arc::new(Mutex::new(Vt { term, parser, gen: 0 })), cache: RowCache::default(), tail: None, io, pid, title: meta.title, cwd: meta.cwd, domain: meta.domain, cmd: meta.cmd,
+        vt: Arc::new(Mutex::new({ let mut v = Vt::new(term, parser); v.gfx.cell = m.cell; v })), cache: RowCache::default(), tail: None, io, pid, title: meta.title, cwd: meta.cwd, domain: meta.domain, cmd: meta.cmd,
         agent: meta.agent, attention: false, last_output: Instant::now(), cols, rows, parent: meta.parent,
         token: meta.token, private: meta.private, marks: Vec::new(),
         ports: Default::default(), queue: Vec::new(), delivered_at: None, rec: None, marks_pending: false, reanchor: false, progress: None,
@@ -702,7 +727,9 @@ fn attach(srv: &Arc<Server>, m: &mut Mux, id: Id, client: ptyhost::Client, pid: 
         for msg in rx {
             let r = match msg {
                 Io::Data(d) => ptyhost::write_frame(&mut input, ptyhost::T_DATA, &d),
-                Io::Resize(c, r) => {
+                Io::Resize(c, r, cw, ch) => {
+                    let px: Vec<u8> = cw.to_le_bytes().into_iter().chain(ch.to_le_bytes()).collect();
+                    let _ = ptyhost::write_frame(&mut input, ptyhost::T_PIXELS, &px);
                     let mut b = c.to_le_bytes().to_vec();
                     b.extend(r.to_le_bytes());
                     ptyhost::write_frame(&mut input, ptyhost::T_RESIZE, &b)
@@ -780,15 +807,16 @@ fn feed(srv: &Arc<Server>, id: Id, data: &[u8], replay: bool) -> bool {
     record(p, data);
     let vt = p.vt.clone();
     drop(m);
-    let (lost, deadline) = {
+    let (lost, deadline, replies) = {
         let mut g = lock_vt(&vt);
         let lost = g.advance(data);
-        (lost, g.parser.sync_timeout().sync_timeout())
+        (lost, g.parser.sync_timeout().sync_timeout(), g.take_replies())
     };
     if let Some(d) = deadline { sync_at(srv, d); }
     let mut m = srv.lock();
     if let Some(p) = m.panes.get_mut(&id) {
         if lost > 0 { p.history_shrank(lost); }
+        if !replies.is_empty() && !replay && Instant::now() >= p.mute_replies_until { p.write(&replies); }
         if !replay { p.last_output = Instant::now(); }
     }
     true
@@ -1957,7 +1985,9 @@ fn event_loop(srv: Arc<Server>, rx: std::sync::mpsc::Receiver<(Id, TE)>) {
         let Some(p) = m.panes.get_mut(&id) else { continue };
         let muted = Instant::now() < p.mute_replies_until;
         match ev {
-            TE::PtyWrite(s) => if !muted { p.write(s.as_bytes()) },
+            // DA1: anuncia sixel (4), como o foot e o xterm com sixel; sem isso
+            // chafa/img2sixel/lsix nao mandam imagem. O resto vai como veio.
+            TE::PtyWrite(s) => if !muted { p.write(if s == "\x1b[?6c" { b"\x1b[?62;4;22c" } else { s.as_bytes() }) },
             TE::Title(t) => p.title = clean(&t, 200),
             TE::ResetTitle => p.title.clear(),
             TE::Bell => {
@@ -1992,7 +2022,8 @@ fn event_loop(srv: Arc<Server>, rx: std::sync::mpsc::Receiver<(Id, TE)>) {
                 if !muted { p.write(f(ARgb { r: c.0, g: c.1, b: c.2 }).as_bytes()); }
             }
             TE::TextAreaSizeRequest(f) => {
-                if !muted { p.write(f(WindowSize { num_lines: p.rows, num_cols: p.cols, cell_width: 8, cell_height: 16 }).as_bytes()); }
+                let (cw, ch) = p.vt().gfx.cell;
+                if !muted { p.write(f(WindowSize { num_lines: p.rows, num_cols: p.cols, cell_width: cw.round() as u16, cell_height: ch.round() as u16 }).as_bytes()); }
             }
             _ => continue,
         }
@@ -2360,7 +2391,7 @@ fn row_runs(row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::
         if f.contains(Flags::DIM) { fl |= 16; }
         if f.contains(Flags::WIDE_CHAR) { fl |= 32; }
         // OSC 8: link que o app pos no texto (o destino pode diferir do texto).
-        let link = cell.hyperlink().map(|h| clean(h.uri(), 2048));
+        let link = cell.hyperlink().map(|h| clean(h.uri(), 2048)).filter(|u| !crate::gfx::is_marker(u));
         let same = run.as_ref().is_some_and(|(r, n)| r.2 == fg && r.3 == bg && r.4 == fl && fl & 32 == 0 && r.5 == link && r.0 + n == col);
         if !same { flush(&mut run, &mut out); run = Some((Run(col, String::new(), fg, bg, fl, link), 0)); }
         let (r, n) = run.as_mut().unwrap();
@@ -2470,7 +2501,8 @@ fn pane_json(p: &mut Pane, id: Id, r: Rect, floating: bool, cap: (usize, f64, bo
         // Pane recuperado de um server anterior (cols = 0): o pty ja tem este
         // tamanho, e o mesmo tamanho nao avisa ninguem. Uma linha a menos e
         // de volta manda o SIGWINCH (no Windows, o ConPTY repinta a tela).
-        if p.cols == 0 { let _ = p.io.send(Io::Resize(r.w, r.h.saturating_sub(1).max(1))); }
+        let cell = { let c = p.vt().gfx.cell; (c.0.round() as u16, c.1.round() as u16) };
+        if p.cols == 0 { let _ = p.io.send(Io::Resize(r.w, r.h.saturating_sub(1).max(1), cell.0, cell.1)); }
         p.cols = r.w;
         p.rows = r.h;
         let lines = p.history_lines(cap.0, cap.1);
@@ -2479,7 +2511,7 @@ fn pane_json(p: &mut Pane, id: Id, r: Rect, floating: bool, cap: (usize, f64, bo
             vt.term.resize(Dims { cols: r.w as usize, lines: r.h as usize });
             vt.term.set_options(TermConfig { scrolling_history: lines, osc52: Osc52::OnlyCopy, ..TermConfig::default() });
         }
-        let _ = p.io.send(Io::Resize(r.w, r.h));
+        let _ = p.io.send(Io::Resize(r.w, r.h, cell.0, cell.1));
         if !p.marks.is_empty() { p.reanchor = true; p.marks_pending = true; p.last_output = Instant::now(); }
     }
     let masked = cap.2 && p.reveal_until.is_none_or(|t| t < Instant::now());
@@ -2489,6 +2521,7 @@ fn pane_json(p: &mut Pane, id: Id, r: Rect, floating: bool, cap: (usize, f64, bo
         let content = vt.term.renderable_content();
         (vt.term.history_size() as i64, content.display_offset as i32, content.mode, content.cursor)
     };
+    let images = pane_images(p, r.h);
     let show_cursor = mode.contains(TermMode::SHOW_CURSOR) && offset == 0 && cursor.shape != CursorShape::Hidden;
     let cur = if show_cursor {
         let shape = match cursor.shape { CursorShape::Beam => "beam", CursorShape::Underline => "underline", _ => "block" };
@@ -2536,7 +2569,7 @@ fn pane_json(p: &mut Pane, id: Id, r: Rect, floating: bool, cap: (usize, f64, bo
         // App pediu o mouse (vim, htop, TUIs): a GUI repassa cliques em SGR.
         "mouse": mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE),
         "mouse_motion": mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
-        "cursor": cur, "blocks": blocks, "ticks": ticks,
+        "cursor": cur, "blocks": blocks, "ticks": ticks, "images": images,
         "sticky": sticky, "input": input, "ports": p.ports, "recording": p.rec.is_some(),
         "queued": p.queue.len(),
         "todo": p.agent.as_ref().and_then(|a| Some([a.todo_done?, a.todo_total?])),
@@ -2546,6 +2579,30 @@ fn pane_json(p: &mut Pane, id: Id, r: Rect, floating: bool, cap: (usize, f64, bo
         "config_dir": p.agent.as_ref().and_then(|a| a.config_dir.clone()),
     });
     PaneOut { id, w: r.w, h: r.h, meta, rows }
+}
+
+/// Imagens visiveis: [id, linha do topo (pode ser negativa), coluna,
+/// colunas, linhas, largura px, altura px], achadas pelas marcas na grade.
+/// Pane sem imagem nao varre nada.
+fn pane_images(p: &Pane, h: u16) -> Value {
+    let vt = p.vt();
+    if vt.gfx.images.is_empty() { return Value::Null; }
+    let t = &vt.term;
+    let (cols, screen, offset) = (t.columns(), t.screen_lines(), t.grid().display_offset() as i32);
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..(h as usize).min(screen) {
+        let row = &t.grid()[Line(i as i32 - offset)];
+        for c in 0..cols {
+            let Some(l) = row[Column(c)].hyperlink() else { continue };
+            let Some((id, r, w, hh)) = vt.gfx.parse_marker(l.uri()) else { continue };
+            let Some(img) = vt.gfx.images.get(&id) else { continue };
+            let top = i as i64 - r as i64;
+            // A mesma colocacao aparece em varias linhas: uma vez so.
+            if seen.insert((id, top, c)) { out.push(json!([id, top, c, w, hh, img.w, img.h])); }
+        }
+    }
+    if out.is_empty() { Value::Null } else { Value::Array(out) }
 }
 
 /// ".claude-trabalho" -> "trabalho"; ".claude" -> "pessoal".
@@ -2751,7 +2808,7 @@ fn target(srv: &Arc<Server>, m: &mut Mux, a: &Value) -> Result<Id, String> {
 #[derive(Clone, Copy)]
 struct Caller(Option<Id>);
 
-const READ_CMDS: [&str; 18] = ["ping", "list", "read", "states", "events", "frame", "doctor", "grep", "last-output", "wait", "last-failure", "history", "blocks", "block-output", "search-all", "agents", "why", "queue-ls"];
+const READ_CMDS: [&str; 19] = ["ping", "list", "read", "states", "events", "frame", "doctor", "grep", "last-output", "wait", "last-failure", "history", "blocks", "block-output", "search-all", "agents", "why", "queue-ls", "image"];
 const MUTATING_PANE: [&str; 10] = ["send", "paste", "close", "scroll", "set-state", "clear-attention", "private", "queue-rm", "queue-up", "queue-now"];
 
 fn is_descendant(m: &Mux, id: Id, of: Id) -> bool {
@@ -2924,6 +2981,19 @@ fn handle(srv: &Arc<Server>, a: &Value, caller: Caller) -> Result<Value, String>
             })).collect();
             proto::ok(json!({"workspaces": ws}))
         }
+        "image" => {
+            // Bytes de uma imagem do pane (PNG em base64), uma vez por imagem: o
+            // frame so diz onde ela esta.
+            let id = target(srv, m, a)?;
+            let img_id = a.get("id").and_then(|v| v.as_u64()).ok_or("falta o id da imagem")? as u32;
+            let (w, h, png) = {
+                let vt = m.panes[&id].vt();
+                let img = vt.gfx.images.get(&img_id).ok_or("imagem nao encontrada")?;
+                (img.w, img.h, img.png.clone())
+            };
+            use base64::Engine;
+            proto::ok(json!({"w": w, "h": h, "png": base64::engine::general_purpose::STANDARD.encode(&*png)}))
+        }
         "frame" => {
             let client = arg_str(a, "client").unwrap_or("cli").to_string();
             let f = frame(srv, m, &client)?;
@@ -2933,6 +3003,18 @@ fn handle(srv: &Arc<Server>, a: &Value, caller: Caller) -> Result<Value, String>
             let c = a.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
             let r = a.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
             m.size = (c.max(2), r.max(2));
+            // Tamanho da celula em pixels: imagens (quantas celulas ocupam), a
+            // resposta ao CSI 14t e o TIOCGWINSZ dos shells (chafa, icat).
+            let cw = a.get("cell_w").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let ch = a.get("cell_h").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            if cw >= 1.0 && ch >= 1.0 && (cw, ch) != m.cell {
+                m.cell = (cw, ch);
+                for p in m.panes.values_mut() {
+                    p.vt().gfx.cell = (cw, ch);
+                    // O mesmo tamanho em celulas: o pty fica sabendo dos pixels.
+                    if p.cols > 0 { let _ = p.io.send(Io::Resize(p.cols, p.rows, cw.round() as u16, ch.round() as u16)); }
+                }
+            }
             proto::ok(json!({}))
         }
         "window-focus" => {
@@ -4662,7 +4744,7 @@ pub fn run() {
     let secrets = cfg.secret_patterns.iter().filter_map(|r| regex::Regex::new(r).ok()).collect();
     let srv = Arc::new(Server {
         mux: Mutex::new(Mux {
-            panes: HashMap::new(), workspaces: Vec::new(), next: 1, size: (100, 30),
+            panes: HashMap::new(), workspaces: Vec::new(), next: 1, size: (100, 30), cell: (9.0, 18.0),
             clients: HashMap::new(), cfg, clipboard: (0, String::new()), events: Vec::new(), event_seq: 0, inbox: Inbox::default(), convs: HashMap::new(), peers: Default::default(), loops: HashMap::new(),
             approvals: Vec::new(), approval_seq: 0, secrets, recovered: 0, resurrect: false, light: false,
             history: load_history(), budget_warned: false, ext: Default::default(), subs: 0, closed: Vec::new(), pip: None, changes: HashMap::new(),
@@ -4748,7 +4830,7 @@ pub(crate) mod testkit {
 
     pub(crate) fn mux(cfg: Config, size: (u16, u16)) -> Mux {
         Mux {
-            panes: HashMap::new(), workspaces: vec![], next: 1, size, clients: HashMap::new(), cfg,
+            panes: HashMap::new(), workspaces: vec![], next: 1, size, cell: (9.0, 18.0), clients: HashMap::new(), cfg,
             clipboard: (0, String::new()), events: vec![], event_seq: 0, inbox: Inbox::default(), convs: HashMap::new(), peers: Default::default(), loops: HashMap::new(), approvals: vec![], approval_seq: 0,
             secrets: vec![], recovered: 0, resurrect: false, light: false, history: vec![], budget_warned: false, ext: Default::default(), subs: 0, closed: Vec::new(), pip: None, changes: HashMap::new(),
         }
@@ -5088,6 +5170,48 @@ mod tests {
     }
 
     #[test]
+    fn imagem_no_frame_e_pelo_cmd_image() {
+        use base64::Engine;
+        let srv = testkit::server((20, 8));
+        let id = testkit::add_panes(&srv, 1)[0];
+        handle(&srv, &json!({"cmd": "resize", "cols": 20, "rows": 8, "cell_w": 10, "cell_h": 20}), Caller(None)).unwrap();
+        // PNG 30x40 px = 3x2 celulas de 10x20.
+        let img = image::RgbaImage::from_pixel(30, 40, image::Rgba([0, 128, 255, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        feed(&srv, id, format!("ab\x1b_Ga=T,f=100,q=2;{b64}\x1b\\Z").as_bytes(), false);
+        let f: Value = serde_json::from_slice(&testkit::client_frame(&srv, "a", &mut Sent::new()).0).unwrap();
+        let ims = f["panes"][0]["images"].as_array().expect("imagens no frame").clone();
+        assert_eq!(ims.len(), 1);
+        // [id, topo, coluna, colunas, linhas, w, h]: comeca na linha 0, coluna 2.
+        assert_eq!(&ims[0].as_array().unwrap()[1..], &[json!(0), json!(2), json!(3), json!(2), json!(30), json!(40)]);
+        // O cursor ficou na ultima linha da imagem, depois dela: o "Z" vai la.
+        let text = pane_text(&srv.lock().panes[&id].vt().term, None);
+        assert!(text.lines().nth(1).unwrap().ends_with('Z'));
+        // A marca nao vira link na tela.
+        assert!(!f["panes"][0].to_string().contains("duckimg"));
+        let r = handle(&srv, &json!({"cmd": "image", "pane": id, "id": ims[0][0]}), Caller(None)).unwrap();
+        assert_eq!((r["w"].as_u64(), r["h"].as_u64()), (Some(30), Some(40)));
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(r["png"].as_str().unwrap()).unwrap(), png);
+        // Rolou: a linha de cima saiu, a de baixo continua (topo negativo).
+        feed(&srv, id, b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7", false);
+        let f: Value = serde_json::from_slice(&testkit::client_frame(&srv, "a", &mut Sent::new()).0).unwrap();
+        assert_eq!(f["panes"][0]["images"][0][1], json!(-1));
+        // Mais uma linha: saiu da tela (continua no historico, mas nao aparece).
+        feed(&srv, id, b"\r\n8", false);
+        let f: Value = serde_json::from_slice(&testkit::client_frame(&srv, "a", &mut Sent::new()).0).unwrap();
+        assert!(f["panes"][0]["images"].is_null(), "{}", f["panes"][0]["images"]);
+        // clear: a imagem some junto com o texto.
+        feed(&srv, id, format!("\x1b_Ga=T,f=100,q=2;{b64}\x1b\\").as_bytes(), false);
+        let f: Value = serde_json::from_slice(&testkit::client_frame(&srv, "a", &mut Sent::new()).0).unwrap();
+        assert!(f["panes"][0]["images"].is_array());
+        feed(&srv, id, b"\x1b[H\x1b[2J", false);
+        let f: Value = serde_json::from_slice(&testkit::client_frame(&srv, "a", &mut Sent::new()).0).unwrap();
+        assert!(f["panes"][0]["images"].is_null());
+    }
+
+    #[test]
     fn plan_rows_shift() {
         // Subiu 2 linhas e entrou 2 novas: so as 2 novas vao.
         assert_eq!(plan_rows(&[1, 2, 3, 4, 5], &[3, 4, 5, 6, 7], true), (2, vec![3, 4]));
@@ -5316,7 +5440,7 @@ mod tests {
         let lua = mlua::Lua::new();
         let t: mlua::Table = lua.load("return { api_scope = 'children' }").eval().unwrap();
         let m = Mux {
-            panes: HashMap::new(), workspaces: vec![], next: 1, size: (10, 10), clients: HashMap::new(),
+            panes: HashMap::new(), workspaces: vec![], next: 1, size: (10, 10), cell: (9.0, 18.0), clients: HashMap::new(),
             cfg: config::parse(&t),
             clipboard: (0, String::new()), events: vec![], event_seq: 0, inbox: Inbox::default(), convs: HashMap::new(), peers: Default::default(), loops: HashMap::new(), approvals: vec![], approval_seq: 0,
             secrets: vec![], recovered: 0, resurrect: false, light: false, history: vec![], budget_warned: false, ext: Default::default(), subs: 0, closed: Vec::new(), pip: None, changes: HashMap::new(),

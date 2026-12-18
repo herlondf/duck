@@ -22,6 +22,10 @@ pub const T_DATA: u8 = 1;
 pub const T_RESIZE: u8 = 2;
 pub const T_KILL: u8 = 3;
 pub const T_REPLAY: u8 = 4;
+/// Tamanho da celula em pixels (u16 w, u16 h), antes do T_RESIZE. Quadro a
+/// parte: um host antigo (que sobreviveu a uma atualizacao) ignora tipos que
+/// nao conhece e continua redimensionando pelo T_RESIZE.
+pub const T_PIXELS: u8 = 5;
 pub const T_EXIT: u8 = 9;
 
 const RING: usize = 256 * 1024;
@@ -78,7 +82,8 @@ fn listen(name: &str) -> std::io::Result<interprocess::local_socket::Listener> {
 struct Pty {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
-    resize: Box<dyn Fn(u16, u16) + Send + Sync>,
+    /// (colunas, linhas, largura e altura em pixels; 0 = desconhecido).
+    resize: Box<dyn Fn(u16, u16, u16, u16) + Send + Sync>,
     /// Espera o shell sair; devolve o exit code (e fecha o PTY, liberando a leitora).
     wait: Box<dyn FnOnce() -> u32 + Send>,
 }
@@ -97,7 +102,7 @@ fn open_pty(spec: &Spec) -> Option<Pty> {
     let m2 = master.clone();
     Some(Pty {
         reader, writer,
-        resize: Box::new(move |cols, rows| { let _ = m2.lock().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }); }),
+        resize: Box::new(move |cols, rows, pw, ph| { let _ = m2.lock().unwrap().resize(PtySize { rows, cols, pixel_width: pw, pixel_height: ph }); }),
         wait: Box::new(move || { let c = child.wait().map(|s| s.exit_code()).unwrap_or(1); drop(master); c }),
     })
 }
@@ -153,7 +158,7 @@ fn open_pty(spec: &Spec) -> Option<Pty> {
         Some(Pty {
             reader: Box::new(reader),
             writer: Box::new(writer),
-            resize: Box::new(move |cols, rows| { ResizePseudoConsole(hpc, COORD { X: cols.max(2) as i16, Y: rows.max(2) as i16 }); }),
+            resize: Box::new(move |cols, rows, _pw, _ph| { ResizePseudoConsole(hpc, COORD { X: cols.max(2) as i16, Y: rows.max(2) as i16 }); }),
             wait: Box::new(move || {
                 let h = proc_h as HANDLE;
                 WaitForSingleObject(h, INFINITE);
@@ -221,13 +226,17 @@ pub fn run(spec_path: &str) -> i32 {
                 // Nem digita nele.
                 if !crate::proto::peer_is_me(&conn) { continue; }
                 let mut conn = conn;
+                let mut cell = (0u16, 0u16);
                 while let Ok((t, data)) = read_frame(&mut conn) {
                     match t {
                         T_DATA => { let _ = writer.write_all(&data); let _ = writer.flush(); }
+                        T_PIXELS if data.len() == 4 => {
+                            cell = (u16::from_le_bytes([data[0], data[1]]), u16::from_le_bytes([data[2], data[3]]));
+                        }
                         T_RESIZE if data.len() == 4 => {
                             let cols = u16::from_le_bytes([data[0], data[1]]);
                             let rows = u16::from_le_bytes([data[2], data[3]]);
-                            resize(cols, rows);
+                            resize(cols, rows, cols.saturating_mul(cell.0), rows.saturating_mul(cell.1));
                         }
                         T_KILL => { std::process::exit(0); }
                         _ => {}

@@ -48,6 +48,9 @@ doing.
 - **Easy to find.** Topic menus (`Ctrl+Shift+1..4`: orchestration,
   extensions, window, settings) and a bar with the main shortcuts; all
   customizable.
+- **Images in the terminal.** The kitty graphics protocol, sixel and iTerm2's
+  `imgcat`: `kitten icat`, `chafa`, `img2sixel`, `yazi` and plots from data
+  tools show up inside the pane and move with the text.
 - **Command blocks.** With shell integration (OSC 133), every command becomes a
   card with exit code and duration, copy/re-run/collapse/pin buttons, and a
   minimap that marks failures.
