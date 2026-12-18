@@ -31,6 +31,7 @@ mod best;
 mod graph;
 mod mobile;
 mod peers;
+mod settings;
 mod tr;
 mod update;
 mod ui;
@@ -349,6 +350,8 @@ struct Overlay {
     /// Paleta: uso por rotulo (ultimo uso em segundos, vezes). Recentes
     /// primeiro com a busca vazia; frequentes sobem no desempate.
     rank: HashMap<String, (u64, u32)>,
+    /// Tela de configuracoes (gui::settings): valor a direita, ←/→ ajusta.
+    settings: bool,
 }
 
 /// Fuzzy por subsequencia: todos os chars na ordem; consecutivos e inicio de
@@ -383,13 +386,13 @@ fn fuzzy(q: &str, s: &str) -> Option<i32> {
 impl Overlay {
     fn list(title: &str, items: Vec<Item>) -> Overlay {
         let mut o = Overlay { title: title.into(), input: String::new(), items, shown: vec![], sel: 0, kind: OverlayKind::List, agents: false,
-            dialog: false, home: false, palette: false, gallery: None, secret: false, peers: false, qr: None, rank: HashMap::new() };
+            dialog: false, home: false, palette: false, gallery: None, secret: false, peers: false, qr: None, rank: HashMap::new(), settings: false };
         o.filter();
         o
     }
     fn prompt(title: &str, initial: &str, action: &str, args: Vec<Value>) -> Overlay {
         Overlay { title: title.into(), input: initial.into(), items: vec![], shown: vec![], sel: 0, kind: OverlayKind::Prompt(action.into(), args), agents: false,
-            dialog: false, home: false, palette: false, gallery: None, secret: false, peers: false, qr: None, rank: HashMap::new() }
+            dialog: false, home: false, palette: false, gallery: None, secret: false, peers: false, qr: None, rank: HashMap::new(), settings: false }
     }
     fn dialog(title: &str, items: Vec<Item>) -> Overlay {
         let mut o = Overlay::list(title, items);
@@ -1372,7 +1375,15 @@ impl Gui {
                 }
                 self.send_size();
             }
-            "settings" => self.open_settings(),
+            "settings" => { self.overlay = None; self.open_settings() }
+            "settings_step" => self.settings_step(&s(0), n(1, 1) as i32),
+            "settings_fonts" => self.settings_fonts(),
+            "settings_shaders" => self.overlay = Some(Overlay::list("Efeito de tela (shader)", vec![
+                Item::new("CRT (curvatura e scanlines)", "", "shader_pick", vec![json!("crt")]),
+                Item::new("Brilho (glow)", "", "shader_pick", vec![json!("glow")]),
+                Item::new("Grão de filme", "", "shader_pick", vec![json!("grain")]),
+                Item::new("Nenhum", "", "shader_pick", vec![json!("")]),
+            ])),
             "setting" => {
                 // [chave lua, valor lua literal] -> ~/.duck-local.lua (o hot reload aplica)
                 match set_local_setting(&s(0), &s(1)) {
@@ -1708,48 +1719,6 @@ impl Gui {
         items
     }
 
-    fn open_settings(&mut self) {
-        let mut items = Vec::new();
-        let mut themes: Vec<String> = config::THEMES.iter().map(|s| s.to_string()).collect();
-        for e in std::fs::read_dir(config::home().join(".duck").join("themes")).into_iter().flatten().flatten() {
-            if let Some(stem) = e.path().file_stem() { themes.push(stem.to_string_lossy().to_string()); }
-        }
-        for t in themes { items.push(Item::new(format!("Tema: {t}"), "", "setting", vec![json!("theme"), json!(format!("{t:?}"))])); }
-        for (label, v) in [("Barra de abas embaixo", "bottom"), ("Barra de abas em cima", "top"), ("Barra de abas escondida", "hidden")] {
-            items.push(Item::new(label, "", "setting", vec![json!("tab_bar"), json!(format!("{v:?}"))]));
-        }
-        for (label, v) in [("Fundo: Acrylic", "acrylic"), ("Fundo: Mica", "mica"), ("Fundo: solido", "none")] {
-            items.push(Item::new(label, "Windows 11", "setting", vec![json!("backdrop"), json!(format!("{v:?}"))]));
-        }
-        for o in ["1.0", "0.95", "0.9", "0.85", "0.8"] { items.push(Item::new(format!("Opacidade: {o}"), "", "setting", vec![json!("opacity"), json!(o)])); }
-        for sz in ["10", "11", "12", "13", "14", "16"] { items.push(Item::new(format!("Tamanho da fonte: {sz}"), "", "setting", vec![json!("font.size"), json!(sz)])); }
-        if let Some(r) = &self.r {
-            for f in r.mono_families() { items.push(Item::new(format!("Fonte: {f}"), "", "setting", vec![json!("font.family"), json!(format!("{f:?}"))])); }
-        }
-        for (label, k, v) in [
-            ("OSC 52 (app escreve no clipboard): perguntar", "clipboard_write", "\"ask\""),
-            ("OSC 52: permitir sempre", "clipboard_write", "\"allow\""),
-            ("OSC 52: negar sempre", "clipboard_write", "\"deny\""),
-            ("Confirmar colar perigoso/varias linhas: sim", "paste_confirm", "true"),
-            ("Confirmar colar perigoso/varias linhas: nao", "paste_confirm", "false"),
-            ("API dos panes: tudo", "api_scope", "\"all\""),
-            ("API dos panes: so os panes que o agente criou", "api_scope", "\"children\""),
-            ("API dos panes: so leitura", "api_scope", "\"read\""),
-            ("FPS maximo: sem limite (vsync)", "max_fps", "0"),
-            ("FPS maximo: 60", "max_fps", "60"),
-            ("FPS maximo: 30 (economia de bateria)", "max_fps", "30"),
-        ] {
-            items.push(Item::new(label, "", "setting", vec![json!(k), json!(v)]));
-        }
-        items.push(Item::new(if self.cfg.translate.enabled { "Tradutor: desligar" } else { "Tradutor: ligar" }, "pt-BR → en no editor, termos da tela", "translate_toggle", vec![]));
-        items.push(Item::new("Imagem de fundo...", "caminho png/jpg", "setting_prompt", vec![json!("background.image"), json!(""), json!("text")]));
-        self.settings_more(&mut items);
-        let path = config::config_path().display().to_string();
-        let edit = if cfg!(windows) { json!(["pwsh", "-NoProfile", "-Command", format!("notepad '{path}'")]) }
-                   else { json!(["sh", "-c", "exec ${VISUAL:-${EDITOR:-vi}} \"$0\"", path]) };
-        items.push(Item::new("Abrir ~/.duck.lua no editor", "", "spawn", vec![json!({"where": "tab", "cmd": edit})]));
-        self.overlay = Some(Overlay::list("Configuracoes (gravam em ~/.duck-local.lua)", items));
-    }
 
     fn open_workspaces(&mut self) {
         let mut items: Vec<Item> = self.frame.workspaces.iter().map(|w| {

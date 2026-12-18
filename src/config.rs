@@ -788,6 +788,22 @@ return { oi = function() return 'oi ' .. duck.os end }").unwrap();
 
 /// Grava `chave = valor` (Lua) num bloco gerenciado do ~/.duck-local.lua; o
 /// hot reload aplica. Chave com ponto vira campo aninhado (font.size).
+/// Valor atual de uma chave da config (a.b.c), ja com o ~/.duck-local.lua,
+/// como literal Lua ("texto", 12, true). None: nao definido (vale o padrao).
+pub fn current_value(t: &Table, key: &str) -> Option<String> {
+    let mut parts: Vec<&str> = key.split('.').collect();
+    let last = parts.pop()?;
+    let mut cur = t.clone();
+    for p in parts { cur = cur.get::<Table>(p).ok()?; }
+    match cur.get::<LuaValue>(last).ok()? {
+        LuaValue::Boolean(b) => Some(b.to_string()),
+        LuaValue::Integer(i) => Some(i.to_string()),
+        LuaValue::Number(n) => Some(if n.fract() == 0.0 { format!("{n:.0}") } else { format!("{n}") }),
+        LuaValue::String(s) => Some(format!("{:?}", s.to_string_lossy())),
+        _ => None,
+    }
+}
+
 pub fn set_local_setting(key: &str, value: &str) -> Result<(), String> {
     let parts: Vec<&str> = key.split('.').collect();
     if parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')) {

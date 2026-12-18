@@ -2172,6 +2172,17 @@ impl Gui {
 
     /// Enter numa lista/prompt (teclado ou clique).
     pub(super) fn overlay_enter(&mut self, o: Overlay) {
+        // Configuracoes: o item muda e a tela continua aberta no mesmo lugar.
+        if o.settings {
+            let key = o.shown.get(o.sel).and_then(|&i| match &o.items[i].action {
+                Action::Builtin(a, args) if a == "settings_step" => args.first().and_then(|k| k.as_str()).map(String::from),
+                _ => None,
+            });
+            if let Some(k) = key {
+                self.overlay = Some(o);
+                return self.settings_step(&k, 1);
+            }
+        }
         match o.kind {
             OverlayKind::List => if let Some(&i) = o.shown.get(o.sel) {
                 let it = o.items[i].clone();
@@ -2237,6 +2248,16 @@ impl Gui {
                 return true;
             }
             _ => {}
+        }
+        // Configuracoes: ←/→ mudam o item selecionado no lugar.
+        if o.settings && matches!(key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)) {
+            let dir = if matches!(key, Key::Named(NamedKey::ArrowRight)) { 1 } else { -1 };
+            let target = o.shown.get(o.sel).and_then(|&i| match &o.items[i].action {
+                Action::Builtin(a, args) if a == "settings_step" => args.first().and_then(|k| k.as_str()).map(String::from),
+                _ => None,
+            });
+            if let Some(k) = target { self.settings_step(&k, dir); }
+            return true;
         }
         // Dialogo: setas laterais trocam o botao.
         if o.dialog {
@@ -2461,54 +2482,6 @@ impl Gui {
         let mut o = Overlay::list("Galeria de temas (a previa muda ao mover a selecao)", items);
         o.gallery = Some(self.cfg.theme.clone());
         self.overlay = Some(o);
-    }
-
-    pub(super) fn settings_more(&mut self, items: &mut Vec<Item>) {
-        let set = |label: &str, k: &str, v: &str| Item::new(label, "", "setting", vec![json!(k), json!(v)]);
-        items.insert(0, Item::new("Galeria de temas (previa ao vivo)", "", "theme_gallery", vec![]));
-        items.insert(1, Item::new("Tema a partir do papel de parede", "", "wallpaper_theme", vec![]));
-        let slider = |label: &str, k: &str, min: f32, max: f32, step: f32| Item::new(label, "slider", "slider", vec![json!(k), json!(label), json!(min), json!(max), json!(step)]);
-        items.extend([
-            slider("Espacamento de linha", "font.line_height", 0.9, 2.0, 0.05),
-            slider("Tamanho da fonte", "font.size", 8.0, 24.0, 0.5),
-            slider("Peso da fonte", "ui.font_weight", 100.0, 900.0, 100.0),
-            slider("Opacidade da janela", "opacity", 0.5, 1.0, 0.02),
-            slider("Raio dos cantos", "ui.radius", 0.0, 16.0, 1.0),
-            set("Barra de abas na lateral (abas verticais)", "tab_bar", "\"left\""),
-            set("Barra de titulo propria (abas + botoes)", "ui.titlebar", "\"custom\""),
-            set("Barra de titulo do Windows", "ui.titlebar", "\"native\""),
-            set("Panes como cartoes (cantos e sombra): sim", "ui.cards", "true"),
-            set("Panes como cartoes: nao", "ui.cards", "false"),
-            set("Brilho no pane ativo: sim", "ui.glow", "true"),
-            set("Brilho no pane ativo: nao", "ui.glow", "false"),
-            set("Cabecalho do pane: so com varios panes", "ui.pane_header", "\"multi\""),
-            set("Cabecalho do pane: sempre", "ui.pane_header", "\"always\""),
-            set("Cabecalho do pane: nunca", "ui.pane_header", "\"off\""),
-            set("Animacoes: sim", "ui.animations", "true"),
-            set("Animacoes: nao", "ui.animations", "false"),
-            set("Cursor suave: sim", "ui.cursor_smooth", "true"),
-            set("Cursor suave: nao", "ui.cursor_smooth", "false"),
-            set("Cursor piscando: sim", "ui.cursor_blink", "true"),
-            set("Cursor piscando: nao", "ui.cursor_blink", "false"),
-            set("Autocompletar em popup: sim", "ui.autocomplete", "\"auto\""),
-            set("Autocompletar em popup: nao", "ui.autocomplete", "\"off\""),
-            set("Realce do comando digitado: fora do pwsh", "ui.syntax", "\"auto\""),
-            set("Realce do comando digitado: sempre", "ui.syntax", "\"always\""),
-            set("Realce do comando digitado: nao", "ui.syntax", "\"off\""),
-            set("Previa ao clicar em arquivo: sim", "ui.link_preview", "true"),
-            set("Previa ao clicar em arquivo: nao (direto no editor)", "ui.link_preview", "false"),
-            set("Ligaduras da fonte: ligadas", "ui.font_features", "{}"),
-            set("Ligaduras da fonte: desligadas", "ui.font_features", "{ '-calt', '-liga' }"),
-            set("Variante da fonte ss01", "ui.font_features", "{ 'ss01' }"),
-            set("Recolher saidas com mais de 300 linhas", "ui.collapse_lines", "300"),
-            set("Nunca recolher saidas", "ui.collapse_lines", "0"),
-            set("Metodo de entrada (IME, japones/chines/coreano): sim", "ime", "true"),
-            set("Metodo de entrada (IME): nao", "ime", "false"),
-            Item::new("Shader: CRT (curvatura e scanlines)", "", "shader_pick", vec![json!("crt")]),
-            Item::new("Shader: brilho (glow)", "", "shader_pick", vec![json!("glow")]),
-            Item::new("Shader: grao de filme", "", "shader_pick", vec![json!("grain")]),
-            Item::new("Shader: nenhum", "", "shader_pick", vec![json!("")]),
-        ]);
     }
 
     fn slider_value(&self, key: &str) -> f32 {
@@ -3201,11 +3174,12 @@ fn draw_overlay(r: &mut Renderer, l: &mut Layer, hits: &mut Vec<Hit>, o: &Overla
         }
         _ => {
             let home = o.home;
-            let ow = if home { (w - 80.0).min(900.0) } else { (w - 40.0).min(cw * 100.0).max(cw * 30.0).min(w - 20.0) };
+            let settings = o.settings;
+            let ow = if home || settings { (w - 80.0).min(900.0) } else { (w - 40.0).min(cw * 100.0).max(cw * 30.0).min(w - 20.0) };
             let row_h = (ch * 1.35).round();
             let x = (w - ow) / 2.0;
             let y = if home { (h * 0.08).max(top + 16.0) } else { (h * 0.12).max(top + 12.0) };
-            let visible = if home { (((h - y - 150.0) / row_h) as usize).clamp(5, 24) } else { (((h * 0.7) / row_h) as usize).clamp(5, 14) };
+            let visible = if home || settings { (((h - y - 150.0) / row_h) as usize).clamp(5, 24) } else { (((h * 0.7) / row_h) as usize).clamp(5, 14) };
             let is_list = matches!(o.kind, OverlayKind::List);
             let rows = if is_list { o.shown.len().min(visible) } else { 0 };
             let head = if home { 64.0 } else { 0.0 };
@@ -3253,13 +3227,40 @@ fn draw_overlay(r: &mut Renderer, l: &mut Layer, hits: &mut Vec<Hit>, o: &Overla
                     }
                     let ty = ry + (row_h - ch * 0.95) / 2.0;
                     let mut lx = x + 22.0;
-                    if home {
+                    if home || settings {
                         let cat = it.hint.split(" · ").next().unwrap_or("").to_string();
                         if cat != last_cat { l.texts.push(TextItem { bold: true, clip_right: Some(x + 180.0), ..uit(lx, ty, &cat, theme.accent, 0.8) }); last_cat = cat; }
                         lx = x + 190.0;
                     }
                     let mut right = x + ow - 22.0;
-                    if !home && !it.hint.is_empty() {
+                    if settings {
+                        // hint: secao · tipo · valor
+                        let mut parts = it.hint.splitn(3, " · ").skip(1);
+                        let (kind, val) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                        match kind {
+                            "bool" => {
+                                let on = val == "ligado";
+                                let (sw, sh) = (34.0, 18.0);
+                                let (sx, sy) = (right - sw, ry + (row_h - sh) / 2.0);
+                                l.shapes.push(Shape::rect(sx, sy, sw, sh, lin(if on { theme.accent } else { mix(theme.muted, theme.bg, 0.55) }, 1.0), sh / 2.0));
+                                let kx = if on { sx + sw - sh + 2.0 } else { sx + 2.0 };
+                                l.shapes.push(Shape::rect(kx, sy + 2.0, sh - 4.0, sh - 4.0, lin(theme.bg, 1.0), (sh - 4.0) / 2.0));
+                                right = sx - 12.0;
+                            }
+                            "choice" | "num" => {
+                                let t = format!("‹  {val}  ›");
+                                let tw = r.measure(&t, true, 0.85);
+                                l.texts.push(uit(right - tw, ry + (row_h - ch * 0.85) / 2.0, &t, if sel { theme.fg } else { theme.accent }, 0.85));
+                                right -= tw + 12.0;
+                            }
+                            _ => {
+                                let t = if val.is_empty() { "›".to_string() } else { format!("{val}  ›") };
+                                let tw = r.measure(&t, true, 0.85).min(ow * 0.4);
+                                l.texts.push(TextItem { clip_right: Some(x + ow - 18.0), ..uit(right - tw, ry + (row_h - ch * 0.85) / 2.0, &t, theme.muted, 0.85) });
+                                right -= tw + 12.0;
+                            }
+                        }
+                    } else if !home && !it.hint.is_empty() {
                         if is_shortcut(&it.hint) { right -= keycaps(r, l, right, ry, row_h, &it.hint, theme) + 8.0; }
                         else {
                             let hw = r.measure(&it.hint, true, 0.78).min(ow * 0.35);

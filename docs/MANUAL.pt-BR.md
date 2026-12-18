@@ -47,7 +47,7 @@ Para compilar, precisa do Rust (`winget install Rustlang.Rustup`) e do MSVC Buil
 | `Ctrl+Shift+3` | Menu Janela: abas, panes e workspaces |
 | `Ctrl+Shift+4` | Menu Configuração |
 | `Ctrl+Shift+/` | Todos os atalhos ligados, com o nome de cada comando |
-| `Ctrl+,` | Configurações (tema, fonte, opacidade, segurança…) |
+| `Ctrl+,` | Configurações: cada opção com o valor atual; Enter muda, ←/→ ajustam |
 | `Alt+\` / `Alt+-` | Dividir à direita / abaixo |
 | `Alt+W` / `Alt+Z` | Fechar pane / zoom do pane |
 | `Ctrl+Shift+W` | Fechar a aba (todos os panes dela) |
@@ -457,6 +457,13 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
 `duck init` cria o arquivo a partir de [`duck.example.lua`](../duck.example.lua),
 a referência comentada. Salvar recarrega na hora. Ajustes da máquina e a tela
 de configurações (`Ctrl+,`) gravam em `~/.duck-local.lua`.
+
+A tela de configurações mostra o valor atual de cada opção, em seções
+(Aparência, Fonte, Terminal, Agentes, Segurança, Atualização). Enter liga e
+desliga ou passa para a próxima opção, `←`/`→` ajustam no lugar e a busca
+filtra por nome ou seção. A mudança vale na hora. O que não está na tela
+(domínios, atalhos, regras de abas, `agent_policy`…) fica no `~/.duck.lua`:
+o último item abre o arquivo no editor.
 
 - **Temas:** 5 embutidos, ou qualquer tema do Ghostty/WezTerm em
   `~/.duck/themes/<nome>`. Com `theme = { dark = …, light = … }`, segue o
