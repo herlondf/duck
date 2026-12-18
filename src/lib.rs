@@ -26,6 +26,7 @@ pub mod linux;
 pub mod peer;
 pub mod secure;
 pub mod relay;
+pub mod report;
 pub mod fcm;
 pub mod mobile;
 pub mod plugins;
@@ -72,6 +73,7 @@ pub fn entry(gui_binary: bool) -> ! {
         Some("install") => cli::install(&args[1..]),
         Some("plugin") => cli::plugin(&args[1..]),
         Some("doctor") => cli::doctor(),
+        Some("report") => report::cli(&args[1..]),
         Some("run") => cli::run_headless(&args[1..]),
         Some("fleet") => cli::fleet(&args[1..]),
         Some("mcp") => cli::mcp(),
@@ -94,7 +96,7 @@ pub fn entry(gui_binary: bool) -> ! {
         Some("toast") => toast::run(args.get(1).map(String::as_str).unwrap_or("")),
         Some("--version" | "-V") => { println!("duck {}", env!("CARGO_PKG_VERSION")); 0 }
         Some("--help" | "-h") => {
-            println!("duck [--workspace NOME] [--restore] [--quick] | cli <cmd> | hook | doctor | run --cmd C | fleet tarefas.txt | mcp | view <arq> | init | install [--hooks settings.json] [--agent-hooks] [--statusline settings.json] [--quick] | config set <chave> <valor> | statusline | quick | plugin add|list|update | guard install|scan | why <pane> | queue ls|add|rm|up|now <pane> | msg <peer>[/aba] [--to aba] texto | send-file <peer> <arq> | peer list|find|connect|invite|join|doctor|sessions | mobile pair|list|revoke|scopes | relay | update [--check|--release|--source]");
+            println!("duck [--workspace NOME] [--restore] [--quick] | cli <cmd> | hook | doctor | report [--json] | run --cmd C | fleet tarefas.txt | mcp | view <arq> | init | install [--hooks settings.json] [--agent-hooks] [--statusline settings.json] [--quick] | config set <chave> <valor> | statusline | quick | plugin add|list|update | guard install|scan | why <pane> | queue ls|add|rm|up|now <pane> | msg <peer>[/aba] [--to aba] texto | send-file <peer> <arq> | peer list|find|connect|invite|join|doctor|sessions | mobile pair|list|revoke|scopes | relay | update [--check|--release|--source]");
             0
         }
         _ => {

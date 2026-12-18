@@ -1030,6 +1030,12 @@ impl Gui {
             "new_tab_admin" => self.new_tab_admin(),
             "welcome" => self.welcome(n(0, 1)),
             "welcome_done" => { self.overlay = None; }
+            "agent_report" => self.agent_report(),
+            "new_tab_at" => self.cmd(json!({"cmd": "spawn", "where": "tab", "cwd": s(0)})),
+            "copy_text" => match with_clip(|c| c.set_text(s(0))) {
+                Ok(_) => self.flash("Copiado"),
+                Err(e) => self.flash(&format!("Nao deu para copiar: {e}")),
+            },
             "loop_prompt" => {
                 let ap = self.frame.active_pane;
                 let pane = if self.frame.panes.iter().any(|p| p.id == ap && !p.agent.is_empty()) { Some(ap) } else { self.agent_in_tab() };
@@ -1670,6 +1676,7 @@ impl Gui {
             b("Agentes: melhor de N (a mesma tarefa em N worktrees; voce escolhe a melhor)", "best_of", vec![]),
             b("Agentes: comparar o melhor de N e escolher", "best_compare", vec![]),
             b("Agentes: revisar o diff e comentar para o agente", "review", vec![]),
+            b("Agentes: relatório de tempo e tokens por projeto (semana)", "agent_report", vec![]),
             b("Git: finalizar worktree (diff, mesclar, remover)", "worktree_finish", vec![]),
             b("Git: instalar a guarda neste repo (barra segredo e palavra proibida no commit/push)", "guard_install", vec![]),
             b("Git: procurar segredos e palavras proibidas no historico do repo", "guard_scan", vec![]),
@@ -2928,6 +2935,29 @@ impl Gui {
         };
         if step < 3 { items.push(Item::new("Pular a apresentação", "Esc", "welcome_done", vec![])); }
         self.overlay = Some(Overlay::list(title, items));
+    }
+
+    /// Relatorio dos agentes (crate::report): por projeto, esta semana e a
+    /// anterior. Enter abre uma aba na pasta do projeto.
+    fn agent_report(&mut self) {
+        use crate::report::{fmt_secs, fmt_tokens, short};
+        let rows = crate::report::load();
+        if rows.is_empty() { return self.flash("Nenhum turno de agente nos últimos 14 dias (o registro começa com os hooks do Duck: duck doctor)"); }
+        let (ts, tt): (u64, u64) = rows.iter().fold((0, 0), |a, r| (a.0 + r.secs, a.1 + r.tokens));
+        let mut items: Vec<Item> = rows.iter().map(|r| {
+            let delta = match (r.secs, r.prev_secs) {
+                (_, 0) => String::new(),
+                (c, p) if c >= p => format!(" ▲{}", fmt_secs(c - p)),
+                (c, p) => format!(" ▼{}", fmt_secs(p - c)),
+            };
+            Item::new(format!("{}  ·  {} trabalhando{delta}", short(&r.project), fmt_secs(r.secs)),
+                [format!("{} turnos", r.turns), if r.tokens > 0 { format!("{} tokens", fmt_tokens(r.tokens)) } else { String::new() }, r.agents.join(", ")]
+                    .into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "),
+                "new_tab_at", vec![json!(r.project)])
+        }).collect();
+        items.push(Item::new("Copiar o relatório (texto)", "duck report", "copy_text", vec![json!(rows.iter().map(|r|
+            format!("{}\t{}\t{} turnos\t{} tokens", short(&r.project), fmt_secs(r.secs), r.turns, fmt_tokens(r.tokens))).collect::<Vec<_>>().join("\n"))]));
+        self.overlay = Some(Overlay::list(&format!("Agentes nos últimos 7 dias: {} trabalhando, {} tokens (▲▼ contra a semana anterior)", fmt_secs(ts), fmt_tokens(tt)), items));
     }
 
     /// Aba de administrador. No Windows um processo nao elevado nao abre um

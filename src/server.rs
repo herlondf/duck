@@ -182,6 +182,12 @@ pub struct Agent {
     pub done_at: Option<u64>,
     #[serde(skip)]
     pub hook_at: Option<Instant>,
+    /// Segundos trabalhando no turno em andamento (relatorio: crate::report).
+    #[serde(skip)]
+    pub work_secs: u64,
+    /// O turno acabou e falta gravar (depois que os tokens do hook chegam).
+    #[serde(skip)]
+    pub turn_end: bool,
 }
 
 /// Bloco de comando (shell integration, OSC 133). Linhas em coordenada
@@ -1941,7 +1947,12 @@ fn set_state(m: &mut Mux, id: Id, state: &str, name: Option<&str>, source: &str)
     let seen = is_seen(m, id);
     let Some(p) = m.panes.get_mut(&id) else { return };
     if state == "none" {
-        p.agent = None;
+        if let Some(a) = p.agent.as_mut() {
+            if a.state == "working" { a.work_secs += now_secs().saturating_sub(a.since); }
+            a.turn_end = a.work_secs > 0;
+        }
+        flush_turn(m, id);
+        if let Some(p) = m.panes.get_mut(&id) { p.agent = None; }
         return;
     }
     let a = p.agent.get_or_insert_with(|| Agent { name: name.unwrap_or("agent").into(), ..Default::default() });
@@ -1951,6 +1962,9 @@ fn set_state(m: &mut Mux, id: Id, state: &str, name: Option<&str>, source: &str)
     if source == "osc" { a.event = Some("osc".into()); }
     a.source = source.into();
     if a.state == state { return; }
+    // Tempo trabalhando: soma cada trecho em working; o turno fecha em done/idle.
+    if a.state == "working" { a.work_secs += now_secs().saturating_sub(a.since); }
+    if matches!(state, "done" | "idle") && a.work_secs > 0 { a.turn_end = true; }
     a.state = state.into();
     a.since = now_secs();
     a.msg = None;
@@ -1967,7 +1981,30 @@ fn set_state(m: &mut Mux, id: Id, state: &str, name: Option<&str>, source: &str)
     }
     emit(m, "agent-state-changed", id);
     if call { emit(m, "attention", id); }
+    // Pelo hook os tokens chegam depois deste set_state: o set-state grava.
+    if source != "hook" { flush_turn(m, id); }
 }
+
+/// Grava o turno que acabou (crate::report). Repaint de 1-2s da heuristica
+/// nao vira turno: fica somando ate passar de 3s.
+fn flush_turn(m: &mut Mux, id: Id) {
+    let Some(p) = m.panes.get_mut(&id) else { return };
+    let cwd = p.cwd.clone();
+    let Some(a) = p.agent.as_mut().filter(|a| a.turn_end) else { return };
+    a.turn_end = false;
+    if a.work_secs < 3 { return; }
+    let mut rec = json!({"at": now_secs(), "agent": a.name, "cwd": cwd, "secs": a.work_secs, "source": a.source});
+    if let Some(s) = &a.session { rec["session"] = json!(s); }
+    if let Some(t) = a.session_tokens { rec["tokens"] = json!(t); }
+    a.work_secs = 0;
+    #[cfg(test)]
+    TURNS.lock().unwrap().push((id, rec));
+    #[cfg(not(test))]
+    crate::report::log_turn(&rec);
+}
+
+#[cfg(test)]
+static TURNS: Mutex<Vec<(Id, Value)>> = Mutex::new(Vec::new());
 
 fn ask(m: &mut Mux, kind: &str, pane: Id, text: String, payload: String) -> u64 {
     m.approval_seq += 1;
@@ -3811,6 +3848,7 @@ fn handle(srv: &Arc<Server>, a: &Value, caller: Caller) -> Result<Value, String>
                     if let Some(d) = arg_str(a, "distro").and_then(|d| wsl_domain(&m.cfg.domains, d)) { p.domain = d; }
                 }
             }
+            flush_turn(m, id);
             // Orcamento de tokens: avisa uma vez quando a soma passa do limite.
             let total: u64 = m.panes.values().filter_map(|p| p.agent.as_ref()?.session_tokens).sum();
             if m.cfg.token_budget > 0 && total > m.cfg.token_budget && !m.budget_warned {
@@ -5181,6 +5219,44 @@ mod tests {
         // Nada mudou: nenhuma linha.
         let f3: Value = serde_json::from_slice(&testkit::client_frame(&srv, "a", &mut sent).0).unwrap();
         assert!(f3["panes"][0]["rows"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn turno_do_agente_vai_para_o_relatorio() {
+        let srv = testkit::server((20, 8));
+        let id = testkit::add_panes(&srv, 1)[0];
+        let set = |state: &str, extra: Value| {
+            let mut req = json!({"cmd": "set-state", "pane": id, "state": state, "agent": "codex", "source": "hook", "session": "s9"});
+            for (k, v) in extra.as_object().unwrap() { req[k] = v.clone(); }
+            handle(&srv, &req, Caller(None)).unwrap();
+        };
+        let back = |secs: u64| { let mut m = srv.lock(); let a = m.panes.get_mut(&id).unwrap().agent.as_mut().unwrap(); a.since -= secs; };
+        let mine = || TURNS.lock().unwrap().iter().filter(|(p, _)| *p == id).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        set("idle", json!({}));
+        set("working", json!({}));
+        back(40);
+        // Esperando aprovacao nao conta; volta a trabalhar mais 20s.
+        set("blocked", json!({}));
+        back(500);
+        set("working", json!({}));
+        back(20);
+        // Os tokens do Stop chegam no mesmo set-state: entram no registro.
+        set("done", json!({"session_tokens": 1234}));
+        let t = mine();
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert_eq!((t[0]["secs"].as_u64(), t[0]["tokens"].as_u64(), t[0]["agent"].as_str(), t[0]["session"].as_str()), (Some(60), Some(1234), Some("codex"), Some("s9")));
+        // Repaint curto da heuristica nao vira turno.
+        set("working", json!({"source": "auto"}));
+        back(1);
+        set("idle", json!({"source": "auto"}));
+        assert_eq!(mine().len(), 1);
+        // Agente fechado no meio do trabalho: o turno grava assim mesmo.
+        set("working", json!({}));
+        back(30);
+        set("none", json!({}));
+        let t = mine();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[1]["secs"].as_u64(), Some(31));
     }
 
     #[test]

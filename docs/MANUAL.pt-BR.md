@@ -388,6 +388,12 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
    - Ao restaurar, cada um volta pela sessão dele: `codex resume <id>`,
      `gemini --resume <id>`, `kiro-cli chat --resume`.
    - `duck doctor` mostra se os hooks estão em cada agente instalado.
+   **Relatório:** cada turno de agente fica registrado (tempo trabalhando,
+   pasta, sessão e tokens) em `<dados>/agent-turns.jsonl`. `duck report`, ou
+   "Agentes: relatório de tempo e tokens" na paleta, mostra por repositório os
+   últimos 7 dias contra a semana anterior. O tempo esperando você (aprovação,
+   pergunta) não conta. Tokens só do Claude Code, que é o único com o
+   transcript num formato conhecido.
 2. **Automático** (qualquer agente, inclusive no WSL): processo do pane ou
    spinner no título. O estado vem da tela: prompt de permissão → `blocked`,
    saída recente → `working`.
