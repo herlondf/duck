@@ -2023,7 +2023,8 @@ impl Gui {
             "agent_timeline" => self.open_agent_timeline(),
             "agent_timeline_transcript" => self.open_timeline(),
             "timeline_step" => self.timeline_step(&s(0), &s(1), n(2) as usize),
-            "timeline_diff" | "timeline_diff_since" | "timeline_rewind_ask" | "timeline_undo_ask" | "timeline_rewind" | "timeline_undo" => {
+            "timeline_fork" => self.timeline_fork(&s(0), &s(1), n(2) as usize, &s(3)),
+            "timeline_diff" | "timeline_diff_since" | "timeline_fork_ask" | "timeline_rewind_ask" | "timeline_undo_ask" | "timeline_rewind" | "timeline_undo" => {
                 self.timeline_action(name, &s(0), &s(1), n(2) as usize)
             }
             "composer" => {

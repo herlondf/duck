@@ -240,6 +240,13 @@ impl Repo {
         Ok((n, gone.len()))
     }
 
+    /// Worktree recem-criada (limpa): poe nela os arquivos da foto `commit`.
+    /// O que nao e do git (copiado pelo .duck-worktree.json) fica.
+    pub fn checkout_snapshot(&self, commit: &str) -> Result<(usize, usize), String> {
+        let head = self.rev("HEAD^{tree}").ok_or("worktree sem HEAD")?;
+        self.write_tree_to_disk(commit, &head)
+    }
+
     /// Desfaz so a mudanca de `from` para `to`, mantendo o que veio depois:
     /// merge de tres vias (base `to`, de um lado o estado atual, do outro
     /// `from`). Conflito: nada muda.
@@ -546,6 +553,30 @@ mod tests {
         let e = r.undo("s1", &s[0].commit, &s[1].commit, "desfazer o passo 1").unwrap_err();
         assert!(e.contains("a.txt"), "{e}");
         assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "tres\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bifurca_a_partir_de_um_passo() {
+        let (d, r) = repo_tmp("fork");
+        snap(&r, "início");
+        std::fs::write(d.join("a.txt"), "do passo 1\n").unwrap();
+        std::fs::write(d.join("n.txt"), "novo\n").unwrap();
+        snap(&r, "Edit");
+        std::fs::write(d.join("a.txt"), "do passo 2\n").unwrap();
+        snap(&r, "Edit de novo");
+        let s = r.steps("s1");
+        let head = s[1].meta["head"].as_str().unwrap().to_string();
+        let wt = d.with_file_name(format!("{}-fork", d.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&wt);
+        sh(&d, &["worktree", "add", "-q", "-b", "fork/p1", &wt.to_string_lossy(), &head]);
+        let f = Repo::at(&wt.to_string_lossy()).unwrap();
+        f.checkout_snapshot(&s[1].commit).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "do passo 1\n");
+        assert!(wt.join("n.txt").exists());
+        // O original segue no passo 2.
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "do passo 2\n");
+        sh(&d, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

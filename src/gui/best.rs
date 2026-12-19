@@ -50,12 +50,19 @@ impl Gui {
     /// Cria a worktree `<repo>-<branch>` com a branch nova a partir do HEAD
     /// do repo do pane ativo: (pasta, linha que sobe o agente, porta, copiados).
     pub(super) fn make_worktree(&self, cwd: &str, profile: usize, branch: &str) -> Result<(String, String, u16, usize, std::path::PathBuf), String> {
+        self.make_worktree_at(cwd, profile, branch, None)
+    }
+
+    /// Igual, com a branch nova saindo de `start` (um commit) em vez do HEAD.
+    pub(super) fn make_worktree_at(&self, cwd: &str, profile: usize, branch: &str, start: Option<&str>) -> Result<(String, String, u16, usize, std::path::PathBuf), String> {
         let top = git(cwd, &["rev-parse", "--show-toplevel"]).ok_or("O pane ativo nao esta num repositorio git")?;
         let top = std::path::PathBuf::from(top.trim());
         let name = top.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "repo".into());
         let dest = top.with_file_name(format!("{name}-{}", branch.replace('/', "-")));
         let dest_s = dest.to_string_lossy().to_string();
-        if git(&top.to_string_lossy(), &["worktree", "add", "-b", branch, &dest_s]).is_none() {
+        let mut args = vec!["worktree", "add", "-b", branch, &dest_s];
+        if let Some(s) = start { args.push(s); }
+        if git(&top.to_string_lossy(), &args).is_none() {
             return Err(format!("git worktree add falhou (a branch {branch} ja existe?)"));
         }
         let cmd = self.cfg.agent_profiles.get(profile).map(|p| p.cmd.clone()).unwrap_or_else(|| "claude".into());
