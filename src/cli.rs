@@ -137,6 +137,14 @@ fn hook_run(agent: &str, proc_name: &str, ev: &Value) -> Option<Value> {
     let policy = hook_policy(agent, &ev);
     let Some(pane) = crate::proto::env("PANE") else { return policy.map(|p| p.0) };
     let name = ev["hook_event_name"].as_str().unwrap_or("");
+    // Linha do tempo (so em pane do Duck: fora dele o .git do usuario nao e tocado).
+    if crate::config::load_config().0.timeline {
+        let label = match name.to_ascii_lowercase().as_str() {
+            "userpromptsubmit" | "beforeagent" => ev["prompt"].as_str().map(|p| format!("pedido: {}", p.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect::<String>())),
+            _ => ask_text(&ev),
+        };
+        crate::timeline::on_event(proc_name, &ev, label);
+    }
     // Decidido pela politica: o agente segue trabalhando, sem esperar voce.
     let state = if policy.is_some() { Some("working") } else { hook_event_state(agent, &ev) };
     let Some(state) = state else { return None };
@@ -780,6 +788,13 @@ pub fn doctor() -> i32 {
             crate::setup::StatusState::Duck => println!("ok statusline do Duck em ~/{name}"),
             crate::setup::StatusState::Other => println!("-- statusline sua em ~/{name} (Uso do Claude: chame `duck statusline` de dentro dela)"),
             crate::setup::StatusState::Missing => println!("-- sem statusline em ~/{name}: duck install --statusline \"{}\"", settings.display()),
+        }
+    }
+    // Linha do tempo no repositorio desta pasta.
+    if let Some(repo) = std::env::current_dir().ok().and_then(|d| crate::timeline::Repo::at(&d.to_string_lossy())) {
+        match repo.off_reason() {
+            Some(r) => println!("!! linha do tempo desligada neste repo: {}", r.trim()),
+            None => println!("ok linha do tempo neste repo: {} sessao(oes) (duck timeline)", repo.sessions().len()),
         }
     }
     // Codex, Gemini CLI e Kiro CLI instalados: estado exato pelos hooks deles.

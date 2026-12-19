@@ -242,6 +242,8 @@ pub struct Config {
     pub guard_words: Vec<String>,
     /// Politica de permissao dos agentes por pasta (crate::policy).
     pub agent_policy: Vec<crate::policy::Rule>,
+    /// Linha do tempo dos agentes (crate::timeline): foto da pasta a cada passo.
+    pub timeline: bool,
     // ---- estabilidade / performance
     pub scrollback_mb: f64,
     pub max_fps: u32,
@@ -544,6 +546,7 @@ pub fn parse(t: &Table) -> Config {
         secret_patterns: list(t, "secret_patterns").unwrap_or_else(|| DEFAULT_SECRETS.iter().map(|s| s.to_string()).collect()),
         secret_mask: t.get::<Option<bool>>("secret_mask").ok().flatten().unwrap_or(true),
         guard_words: t.get::<Table>("guard").ok().and_then(|g| list(&g, "words")).unwrap_or_default(),
+        timeline: t.get::<Option<bool>>("timeline").ok().flatten().unwrap_or(true),
         agent_policy: t.get::<Table>("agent_policy").map(|r| r.sequence_values::<Table>().flatten()
             .map(|x| crate::policy::Rule { path: s(&x, "path", ""), allow: list(&x, "allow").unwrap_or_default(), deny: list(&x, "deny").unwrap_or_default() })
             .filter(|r| !r.path.is_empty()).collect()).unwrap_or_default(),

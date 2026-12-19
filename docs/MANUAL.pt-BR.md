@@ -412,6 +412,29 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
      do Duck"). Os hooks do Claude precisam do evento `PermissionRequest`:
      rode o `duck install --hooks` de novo depois de atualizar.
 
+   **Linha do tempo (Ctrl+Z para agentes):** a cada passo do agente (o
+   pedido, antes de cada ferramenta, o fim do turno), o Duck tira uma foto da
+   pasta do projeto. Vale para qualquer agente com os hooks do Duck e pega
+   tudo o que mudou no disco, não só as edições pela ferramenta do agente:
+   `sed -i`, `npm install`, um script que apaga arquivos.
+   - `duck timeline`: os passos da sessão mais recente deste repositório,
+     com o que rodou e o tamanho da mudança. `--sessions` lista as sessões,
+     `--session S` escolhe uma.
+   - `duck rewind N`: volta a pasta para como estava depois do passo N
+     (`0` é o ponto de partida). Antes ele tira uma foto, então voltar também
+     se desfaz (a mensagem diz o número).
+   - `duck rewind --undo N`: desfaz só o passo N, mantendo o que veio depois.
+   - As fotos ficam em refs escondidos do git (`refs/duck/timeline/…`), num
+     índice próprio: a sua branch, o `HEAD` e o staging não mudam. Os commits
+     que o agente fez continuam; voltar mexe só nos arquivos.
+   - Fica de fora o que o `.gitignore` ignora e arquivo não rastreado com mais
+     de 32 MB. Só em repositório git e só em pane do Duck. As 30 sessões mais
+     recentes de cada repositório ficam guardadas.
+   - Cada foto custa ~50 ms num projeto pequeno e ~130 ms com 30 mil
+     arquivos. Se uma passar de 2 s, a linha do tempo se desliga naquele
+     repositório (`duck doctor` mostra; apagar `.git/duck-timeline.off`
+     religa). `timeline = false` desliga em tudo.
+
    **Relatório:** cada turno de agente fica registrado (tempo trabalhando,
    pasta, sessão e tokens) em `<dados>/agent-turns.jsonl`. `duck report`, ou
    "Agentes: relatório de tempo e tokens" na paleta, mostra por repositório os

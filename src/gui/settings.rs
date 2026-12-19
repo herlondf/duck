@@ -62,6 +62,7 @@ pub(super) const SCHEMA: &[Setting] = &[
     set("Terminal", "ime", "Método de entrada (japonês, chinês, coreano)", YES_NO, "true"),
     set("Terminal", "max_fps", "Quadros por segundo", Kind::Choice(&[("0", "sem limite"), ("60", "60"), ("30", "30 (bateria)")]), "0"),
     // Agentes
+    set("Agentes", "timeline", "Linha do tempo (foto da pasta a cada passo do agente)", YES_NO, "true"),
     set("Agentes", "confirm_agent_actions", "Confirmar ações dos agentes na janela", YES_NO, "true"),
     set("Agentes", "api_scope", "O que um pane pode fazer pela API", Kind::Choice(&[("\"all\"", "tudo"), ("\"children\"", "só nos panes que criou"), ("\"read\"", "só ler")]), "\"all\""),
     set("Agentes", "notify", "Avisos do sistema", YES_NO, "true"),
@@ -211,7 +212,7 @@ mod tests {
                 "api_scope" => format!("{:?}", cfg.api_scope), "secret_mask" => format!("{}", cfg.secret_mask), "audit" => format!("{}", cfg.audit),
                 "update_check" => format!("{}", cfg.update_check), "update_auto" => format!("{}", cfg.update_auto),
                 "shell_integration" => format!("{}", cfg.shell_integration), "ime" => format!("{}", cfg.ime),
-                "confirm_agent_actions" => format!("{}", cfg.confirm_agent_actions), "notify_command_secs" => format!("{}", cfg.notify_command_secs),
+                "confirm_agent_actions" => format!("{}", cfg.confirm_agent_actions), "timeline" => format!("{}", cfg.timeline), "notify_command_secs" => format!("{}", cfg.notify_command_secs),
                 "ui.cards" => format!("{}", cfg.ui.cards), "ui.glow" => format!("{}", cfg.ui.glow), "ui.animations" => format!("{}", cfg.ui.animations),
                 "ui.radius" => format!("{}", cfg.ui.radius), "ui.titlebar" => format!("{:?}", cfg.ui.titlebar), "ui.density" => format!("{:?}", cfg.ui.density),
                 "ui.pane_header" => format!("{:?}", cfg.pane_header), "ui.font_weight" => format!("{}", cfg.ui.font_weight),
