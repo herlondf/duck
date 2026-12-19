@@ -2020,7 +2020,12 @@ impl Gui {
                 self.stats.lock().unwrap().want_procs = self.sys_panel;
                 self.send_size();
             }
-            "agent_timeline" => self.open_timeline(),
+            "agent_timeline" => self.open_agent_timeline(),
+            "agent_timeline_transcript" => self.open_timeline(),
+            "timeline_step" => self.timeline_step(&s(0), &s(1), n(2) as usize),
+            "timeline_diff" | "timeline_diff_since" | "timeline_rewind_ask" | "timeline_undo_ask" | "timeline_rewind" | "timeline_undo" => {
+                self.timeline_action(name, &s(0), &s(1), n(2) as usize)
+            }
             "composer" => {
                 // Comeca com o que ja estava digitado no prompt (e apaga de la).
                 let typed = self.typed_now().unwrap_or_default();
@@ -2318,7 +2323,7 @@ impl Gui {
     }
 
     /// Linha do tempo da sessao do agente: pedidos, ferramentas, arquivos, erros.
-    fn open_timeline(&mut self) {
+    pub(super) fn open_timeline(&mut self) {
         let pick = self.active().filter(|p| p.session.is_some()).map(|p| (p.session.clone(), p.config_dir.clone()))
             .or_else(|| self.frame.panes.iter().find(|p| p.session.is_some()).map(|p| (p.session.clone(), p.config_dir.clone())));
         let Some((Some(session), dir)) = pick else { return self.flash("Nenhuma sessao de agente nesta aba (hooks do Duck instalados?)") };

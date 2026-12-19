@@ -192,7 +192,7 @@ use so far.
 | `Ctrl+Shift+S` / `Ctrl+Alt+N` | Switch / create workspace |
 | `Ctrl+Alt+M` | Move the tab to another workspace |
 | `Ctrl+Shift+A` | Agent Manager: every agent in a live grid |
-| `Ctrl+Shift+I` / `Ctrl+Shift+Y` | Agents panel (all agents, approve, queue) / session timeline |
+| `Ctrl+Shift+I` / `Ctrl+Shift+Y` | Agents panel (all agents, approve, queue) / timeline: diff, rewind or undo any agent step |
 | `Ctrl+Shift+E` | Fix the last failed command with an agent |
 | `Ctrl+Shift+Enter` | Multi-line command editor (undo, selection) |
 | `Ctrl+,` | Settings: themes, sliders, shaders, fonts |

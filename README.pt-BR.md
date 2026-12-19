@@ -190,7 +190,7 @@ prática.
 | `Ctrl+Shift+S` / `Ctrl+Alt+N` | Trocar / criar workspace |
 | `Ctrl+Alt+M` | Mover a aba para outro workspace |
 | `Ctrl+Shift+A` | Agent Manager: todos os agentes numa grade ao vivo |
-| `Ctrl+Shift+I` / `Ctrl+Shift+Y` | Painel dos agentes (todos, aprovar, fila) / linha do tempo da sessão |
+| `Ctrl+Shift+I` / `Ctrl+Shift+Y` | Painel dos agentes (todos, aprovar, fila) / linha do tempo: diff, voltar ou desfazer qualquer passo |
 | `Ctrl+Shift+E` | Corrigir com agente o último comando que falhou |
 | `Ctrl+Shift+Enter` | Editor de comando em várias linhas (desfazer, seleção) |
 | `Ctrl+,` | Configurações: temas, sliders, shaders, fontes |

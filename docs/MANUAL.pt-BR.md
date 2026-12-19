@@ -57,7 +57,7 @@ Para compilar, precisa do Rust (`winget install Rustlang.Rustup`) e do MSVC Buil
 | `Alt+R` | Renomear aba (nome fixo: o título que o agente põe no terminal não muda mais a aba; vazio volta ao automático) |
 | `Alt+A` | Painel de agentes (`Enter` foca, `Ctrl+Y` aprova, `Ctrl+N` nega) |
 | `Ctrl+Shift+H` | Sessões do Claude para retomar (todos os perfis) |
-| `Ctrl+Shift+I` / `Ctrl+Shift+Y` | Painel do agente / linha do tempo da sessão |
+| `Ctrl+Shift+I` / `Ctrl+Shift+Y` | Painel do agente / linha do tempo (diff, voltar e desfazer cada passo) |
 | `Ctrl+Shift+Enter` | Editor de comando (várias linhas, Ctrl+Z) |
 | `Ctrl+Shift+Z` | Modo foco |
 | `Ctrl+Shift+Home` | Tela inicial (projetos, sessões, ações) |
@@ -424,6 +424,9 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
      (`0` é o ponto de partida). Antes ele tira uma foto, então voltar também
      se desfaz (a mensagem diz o número).
    - `duck rewind --undo N`: desfaz só o passo N, mantendo o que veio depois.
+   - Na janela: `Ctrl+Shift+Y` mostra os passos do agente do pane, e Enter
+     num passo abre o diff, "voltar para depois deste passo" e "desfazer só
+     este passo" (os dois pedem confirmação).
    - As fotos ficam em refs escondidos do git (`refs/duck/timeline/…`), num
      índice próprio: a sua branch, o `HEAD` e o staging não mudam. Os commits
      que o agente fez continuam; voltar mexe só nos arquivos.

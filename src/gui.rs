@@ -32,6 +32,7 @@ mod graph;
 mod mobile;
 mod peers;
 mod settings;
+mod timeline;
 mod tr;
 mod update;
 mod ui;
