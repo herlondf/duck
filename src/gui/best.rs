@@ -144,17 +144,22 @@ impl Gui {
             // Mudanca contra o commit de partida (commits + o que esta solto).
             let from = git(&e.dir, &["merge-base", &run.base, "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_else(|| run.base.clone());
             let stat_raw = git(&e.dir, &["diff", "--shortstat", &from]).unwrap_or_default();
-            let lines = stat_lines(&stat_raw);
-            let untracked = git(&e.dir, &["ls-files", "--others", "--exclude-standard"]).map(|s| s.lines().count()).unwrap_or(0);
+            // Arquivo novo sem git add (o comum num agente) tambem e mudanca:
+            // entra nos arquivos e nas linhas.
+            let new_files: Vec<String> = git(&e.dir, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().lines().map(String::from).collect();
+            let new_lines: u64 = new_files.iter().map(|f| count_lines(&std::path::Path::new(&e.dir).join(f))).sum();
+            let (files, ins, del) = stat_nums(&stat_raw);
+            let (files, ins) = (files + new_files.len() as u64, ins + new_lines);
+            let lines = ins + del;
             let (secs, tokens, _) = crate::report::usage_in(&log, &e.dir, run.at);
             let st = match state.as_str() { "working" => "trabalhando", "blocked" => "pede aprovação", "done" => "terminou", "idle" => "parado", "" => "sem agente", s => s };
             // Ordem: passou > em andamento/sem verificacao > falhou; depois a
             // menor mudanca (que nao seja vazia), o menor tempo, menos tokens.
             let rank = match phase.as_str() { "passed" => 0, "failed" | "stopped" => 2, _ => 1 };
-            let empty = lines == 0 && untracked == 0;
+            let empty = files == 0;
             let key = (rank, empty, lines, secs, tokens);
-            let mut cols = vec![check, if empty { "sem mudança".into() } else { short_stat(&stat_raw) }];
-            if untracked > 0 { cols.push(format!("+{untracked} novo(s)")); }
+            let mut cols = vec![check, if empty { "sem mudança".into() } else { format!("{files} arq +{ins} −{del}") }];
+            if !new_files.is_empty() { cols.push(format!("{} novo(s)", new_files.len())); }
             if secs > 0 { cols.push(crate::report::fmt_secs(secs)); }
             if tokens > 0 { cols.push(format!("{} tokens", crate::report::fmt_tokens(tokens))); }
             rows.push((key, letter, i, cols.join(" · "), format!("{st} · {} · porta {}", e.branch, e.port)));
@@ -215,18 +220,21 @@ fn find_agent_state(list: &Value, pane: u64) -> String {
     String::new()
 }
 
-/// Linhas mudadas (inseridas + apagadas) de um --shortstat.
-fn stat_lines(s: &str) -> u64 {
-    s.split(',').filter(|p| p.contains("insertion") || p.contains("deletion"))
-        .filter_map(|p| p.split_whitespace().next()?.parse::<u64>().ok()).sum()
+/// (arquivos, inseridas, apagadas) de um --shortstat.
+fn stat_nums(s: &str) -> (u64, u64, u64) {
+    let num = |k: &str| s.split(',').find(|p| p.contains(k)).and_then(|p| p.split_whitespace().next()?.parse().ok()).unwrap_or(0);
+    (num("file"), num("insertion"), num("deletion"))
 }
 
-/// " 3 files changed, 40 insertions(+), 2 deletions(-)" -> "3 arq +40 −2".
-fn short_stat(s: &str) -> String {
-    let num = |k: &str| s.split(',').find(|p| p.contains(k)).and_then(|p| p.split_whitespace().next()).unwrap_or("0").to_string();
-    if s.trim().is_empty() { return "sem mudanca".into(); }
-    format!("{} arq +{} −{}", num("file"), num("insertion"), num("deletion"))
+/// Linhas de um arquivo novo (ate 4 MB; binario conta 0).
+fn count_lines(p: &std::path::Path) -> u64 {
+    match std::fs::metadata(p) { Ok(m) if m.is_file() && m.len() <= 4 << 20 => {} _ => return 0 }
+    let Ok(b) = std::fs::read(p) else { return 0 };
+    if b.contains(&0) { return 0; }
+    let n = b.iter().filter(|&&c| c == b'\n').count() as u64;
+    n + u64::from(!b.is_empty() && !b.ends_with(b"\n"))
 }
+
 
 fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
@@ -269,7 +277,8 @@ mod tests {
         assert_eq!(parse_spec(""), (2, String::new()));
         assert_eq!(parse_spec("npm test"), (2, "npm test".into()));
         assert_eq!(parse_spec("9 x"), (6, "x".into()));
-        assert_eq!(short_stat(" 3 files changed, 40 insertions(+), 2 deletions(-)\n"), "3 arq +40 −2");
-        assert_eq!(short_stat(" 1 file changed, 1 deletion(-)"), "1 arq +0 −1");
+        assert_eq!(stat_nums(" 1 file changed, 1 deletion(-)"), (1, 0, 1));
+        assert_eq!(stat_nums(" 3 files changed, 40 insertions(+), 2 deletions(-)\n"), (3, 40, 2));
+        assert_eq!(stat_nums(""), (0, 0, 0));
     }
 }

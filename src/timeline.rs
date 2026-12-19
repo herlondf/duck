@@ -332,6 +332,23 @@ pub fn clean_session(s: &str) -> String {
 
 /// Chamado pelo `duck hook` em cada evento. Rapido e silencioso: erro nao
 /// atrapalha o agente (o hook nunca falha por causa da linha do tempo).
+/// Os agentes mandam caminho absoluto (Edit(/home/u/app/src/x.rs)): no
+/// rotulo, o caminho fica relativo ao repositorio (Edit(src/x.rs)).
+pub fn relative_label(top: &Path, label: &str) -> String {
+    let t = top.to_string_lossy().replace('\\', "/");
+    let t = t.trim_end_matches('/');
+    let mut out = label.replace('\\', "/").replace(&format!("{t}/"), "");
+    // No Windows o git da "C:/x" e o agente pode mandar "c:\x".
+    if cfg!(windows) {
+        let lower = out.to_lowercase();
+        let pre = format!("{}/", t.to_lowercase());
+        while let Some(i) = lower.find(&pre) { out.replace_range(i..i + pre.len(), ""); if out.to_lowercase().find(&pre).is_none() { break; } }
+    }
+    // Sem caminho nenhum para trocar, mantem as barras como vieram.
+    if out == label.replace('\\', "/") && !label.contains(&*t) { return label.to_string(); }
+    out
+}
+
 pub fn on_event(agent: &str, ev: &Value, label: Option<String>) {
     let name = ev["hook_event_name"].as_str().unwrap_or("").to_ascii_lowercase();
     let kind = match name.as_str() {
@@ -359,7 +376,7 @@ pub fn on_event(agent: &str, ev: &Value, label: Option<String>) {
         for l in labels.iter().filter(|l| !l.starts_with("início") && !l.starts_with("fora do agente")) { repo.add_pending(&session, l); }
     }
     // A acao que vai rodar agora entra na proxima foto.
-    if let Some(l) = label.filter(|_| kind == "tool" || kind == "prompt") { repo.add_pending(&session, &l); }
+    if let Some(l) = label.filter(|_| kind == "tool" || kind == "prompt") { repo.add_pending(&session, &relative_label(&repo.top, &l)); }
     if t0.elapsed() > SLOW {
         let _ = std::fs::write(repo.git_dir.join("duck-timeline.off"),
             format!("foto levou {:.1}s (repositorio grande): linha do tempo desligada aqui. Apague este arquivo para religar.\n", t0.elapsed().as_secs_f32()));
@@ -578,6 +595,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "do passo 2\n");
         sh(&d, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rotulo_com_caminho_relativo_ao_repositorio() {
+        let top = Path::new("/home/u/app");
+        assert_eq!(relative_label(top, "Edit(/home/u/app/src/x.rs)"), "Edit(src/x.rs)");
+        assert_eq!(relative_label(top, "Bash(cd /home/u/app/web && npm test)"), "Bash(cd web && npm test)");
+        assert_eq!(relative_label(top, "Read(/etc/hosts)"), "Read(/etc/hosts)");
+        assert_eq!(relative_label(top, "Bash(printf 'a\\tb')"), "Bash(printf 'a\\tb')");
+        assert_eq!(relative_label(top, "Edit(/home/u/app-2/x.rs)"), "Edit(/home/u/app-2/x.rs)");
     }
 
     #[test]
