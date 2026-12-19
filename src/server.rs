@@ -1134,7 +1134,7 @@ fn line_text(term: &Term<Listener>, line: i32) -> String {
     for c in 0..term.columns() {
         let cell = &row[Column(c)];
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { continue; }
-        s.push(cell.c);
+        s.push(if cell.c == '\t' { ' ' } else { cell.c });
     }
     s.trim_end().to_string()
 }
@@ -2434,7 +2434,10 @@ fn row_runs(row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::
         let same = run.as_ref().is_some_and(|(r, n)| r.2 == fg && r.3 == bg && r.4 == fl && fl & 32 == 0 && r.5 == link && r.0 + n == col);
         if !same { flush(&mut run, &mut out); run = Some((Run(col, String::new(), fg, bg, fl, link), 0)); }
         let (r, n) = run.as_mut().unwrap();
-        r.1.push(cell.c);
+        // O alacritty guarda o \t na celula onde o tab comecou (para copiar),
+        // e as celulas ate a parada ja vem em branco: desenhado como tab, o
+        // shaper o alargaria e empurraria o resto da linha para fora do pane.
+        r.1.push(if cell.c == '\t' { ' ' } else { cell.c });
         *n += 1;
         if let Some(z) = cell.zerowidth() { r.1.extend(z.iter()); *n += z.len(); }
     }
@@ -4953,6 +4956,22 @@ pub(crate) mod testkit {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tab_vira_espaco_na_celula_e_nao_empurra_a_linha() {
+        use alacritty_terminal::event::VoidListener;
+        let size = Dims { cols: 20, lines: 2 };
+        let mut t = Term::new(alacritty_terminal::term::Config::default(), &size, VoidListener);
+        let mut p = super::ansi::Processor::<super::ansi::StdSyncHandler>::new();
+        p.advance(&mut t, b"a\tb\tc");
+        let row = &t.grid()[Line(0)];
+        let runs = row_runs(row, 20);
+        let text: String = runs.iter().map(|r| format!("{}:{}|", r.0, r.1)).collect();
+        assert!(!text.contains('\t'), "{text}");
+        // O "b" fica na coluna 8 e o "c" na 16, como no grid.
+        let all: String = { let mut v = vec![' '; 20]; for r in &runs { for (i, ch) in r.1.chars().enumerate() { v[r.0 + i] = ch; } } v.into_iter().collect() };
+        assert_eq!(all.trim_end(), "a       b       c");
+    }
+
     use super::*;
 
     #[test]
