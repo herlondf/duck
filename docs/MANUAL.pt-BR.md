@@ -230,8 +230,11 @@ Para compilar, precisa do Rust (`winget install Rustlang.Rustup`) e do MSVC Buil
 - **Melhor de N:** paleta → "Agentes: melhor de N". A mesma tarefa vai para N
   agentes (2 a 6), cada um numa worktree `<repo>-best-...` com porta própria,
   lado a lado num workspace. Com um comando de verificação (`3 cargo test`),
-  cada um entra no loop até passar. "Agentes: comparar o melhor de N" mostra,
-  por candidato, o loop, o tamanho da mudança e o estado; Enter num deles
+  cada um entra no loop até passar. "Agentes: comparar o melhor de N" é o
+  **placar**: por candidato, a verificação (passou, falhou ou em andamento),
+  o tamanho da mudança, o tempo trabalhando e os tokens desde a rodada,
+  ordenados do melhor para o pior (passou primeiro, depois a menor mudança,
+  o menor tempo e menos tokens), com ★ no primeiro. Enter num deles
   abre o diff, vai até o pane ou **escolhe**: commit do que ficou solto, merge
   na branch base e remoção das outras worktrees e branches.
 - **Orçamento:** `token_budget` avisa (toast e barra) quando a soma de tokens
@@ -428,7 +431,9 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
      avisa e nada muda).
    - Na janela: `Ctrl+Shift+Y` mostra os passos do agente do pane, e Enter
      num passo abre o diff, "voltar para depois deste passo" e "desfazer só
-     este passo" (os dois pedem confirmação).
+     este passo" (os dois pedem confirmação). "Bifurcar daqui" cria uma
+     worktree com a pasta exatamente como estava naquele passo e sobe um
+     agente novo nela, para tentar outro caminho sem perder o atual.
    - As fotos ficam em refs escondidos do git (`refs/duck/timeline/…`), num
      índice próprio: a sua branch, o `HEAD` e o staging não mudam. Os commits
      que o agente fez continuam; voltar mexe só nos arquivos.

@@ -92,6 +92,37 @@ pub fn aggregate(lines: &str, now: u64, project: &mut dyn FnMut(&str) -> String)
     v
 }
 
+/// Uso dos agentes numa pasta (e subpastas) desde `since`:
+/// (segundos trabalhando, tokens, turnos). Usado no placar do melhor de N.
+pub fn usage_in(lines: &str, dir: &str, since: u64) -> (u64, u64, u64) {
+    let norm = |s: &str| { let s = s.replace('\\', "/"); let s = s.trim_end_matches('/').to_string(); if cfg!(windows) { s.to_lowercase() } else { s } };
+    let dir = norm(dir);
+    let inside = |c: &str| { let c = norm(c); c == dir || c.starts_with(&format!("{dir}/")) };
+    let (mut secs, mut turns) = (0, 0);
+    // sessao -> (ultimo valor antes de since, maximo depois)
+    let mut sess: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for l in lines.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        if !inside(v["cwd"].as_str().unwrap_or("")) { continue; }
+        let at = v["at"].as_u64().unwrap_or(0);
+        if at >= since { secs += v["secs"].as_u64().unwrap_or(0); turns += 1; }
+        if let (Some(s), Some(t)) = (v["session"].as_str().filter(|s| !s.is_empty()), v["tokens"].as_u64()) {
+            let e = sess.entry(s.to_string()).or_default();
+            if at < since { e.0 = e.0.max(t); } else { e.1 = e.1.max(t); }
+        }
+    }
+    let tokens = sess.values().filter(|e| e.1 > 0).map(|e| e.1.saturating_sub(e.0)).sum();
+    (secs, tokens, turns)
+}
+
+/// O texto do log (o arquivo atual e o anterior).
+pub fn log_text() -> String {
+    let f = turns_file();
+    let mut text = std::fs::read_to_string(f.with_extension("jsonl.1")).unwrap_or_default();
+    text.push_str(&std::fs::read_to_string(&f).unwrap_or_default());
+    text
+}
+
 pub fn fmt_secs(s: u64) -> String {
     match s {
         0..=59 => format!("{s}s"),
@@ -115,9 +146,7 @@ pub fn short(project: &str) -> String {
 }
 
 pub fn load() -> Vec<Row> {
-    let f = turns_file();
-    let mut text = std::fs::read_to_string(f.with_extension("jsonl.1")).unwrap_or_default();
-    text.push_str(&std::fs::read_to_string(&f).unwrap_or_default());
+    let text = log_text();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut cache = BTreeMap::new();
     aggregate(&text, now, &mut |c| project_of(c, &mut cache))
@@ -194,5 +223,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(fmt_secs(3725), "1h02");
         assert_eq!(fmt_tokens(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn uso_na_pasta_da_worktree_desde_a_rodada() {
+        let l = [
+            r#"{"at":100,"cwd":"/r/app-best-a","secs":50,"session":"x","tokens":900}"#,
+            r#"{"at":200,"cwd":"/r/app-best-a/src","secs":30,"session":"x","tokens":1500}"#,
+            r#"{"at":210,"cwd":"/r/app-best-a","secs":20,"session":"y","tokens":400}"#,
+            r#"{"at":220,"cwd":"/r/app-best-ab","secs":99,"session":"z","tokens":7}"#,
+            r#"{"at":230,"cwd":"/r/app","secs":99}"#,
+        ].join("\n");
+        // Desde 150: x gastou 1500-900, y 400; a pasta vizinha "app-best-ab" nao conta.
+        assert_eq!(usage_in(&l, "/r/app-best-a/", 150), (50, 1000, 2));
     }
 }

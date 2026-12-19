@@ -120,31 +120,53 @@ impl Gui {
             n, if check.is_empty() { String::new() } else { format!(", cada um em loop ate `{check}` passar") }));
     }
 
-    /// Comparacao da ultima rodada: loop, estado e tamanho da mudanca de cada um.
+    /// Placar da ultima rodada: verificacao, tamanho da mudanca, tempo e
+    /// tokens de cada um, do melhor para o pior (★ no primeiro).
     pub(super) fn best_compare(&mut self) {
         let Some(run) = load_runs().pop() else { return self.flash("Nenhuma rodada de melhor de N (Agentes: melhor de N)") };
         let states = self.call(json!({"cmd": "list"})).unwrap_or_default();
         let loops = self.call(json!({"cmd": "loops"})).unwrap_or_default();
-        let mut items = Vec::new();
+        let log = crate::report::log_text();
+        let mut rows = Vec::new();
         for (i, e) in run.entries.iter().enumerate() {
             let letter = (b'a' + i as u8) as char;
             let state = find_agent_state(&states, e.pane);
             let lp = loops["loops"].as_array().into_iter().flatten().find(|l| l["pane"].as_u64() == Some(e.pane));
-            let lp_s = lp.map(|l| match l["phase"].as_str().unwrap_or("") {
-                "passed" => format!("✓ passou em {}", l["iter"]),
-                "failed" => format!("✗ falhou {} vez(es)", l["iter"]),
+            let phase = lp.map(|l| l["phase"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+            let iter = lp.and_then(|l| l["iter"].as_u64()).unwrap_or(0);
+            let check = match phase.as_str() {
+                "passed" => format!("✓ passou ({iter}ª)"),
+                "failed" => format!("✗ falhou {iter}x"),
                 "stopped" => "loop parado".to_string(),
-                _ => format!("⟳ volta {}/{}", l["iter"].as_u64().unwrap_or(0) + 1, l["max"]),
-            }).unwrap_or_else(|| if run.check.is_empty() { "sem verificacao".into() } else { "loop ainda nao comecou".into() });
+                "" => if run.check.is_empty() { "sem verificação".into() } else { "verificação não começou".into() },
+                _ => format!("⟳ volta {}/{}", iter + 1, lp.map(|l| l["max"].clone()).unwrap_or_default()),
+            };
             // Mudanca contra o commit de partida (commits + o que esta solto).
             let from = git(&e.dir, &["merge-base", &run.base, "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_else(|| run.base.clone());
-            let stat = git(&e.dir, &["diff", "--shortstat", &from]).map(|s| short_stat(&s)).unwrap_or_else(|| "?".into());
+            let stat_raw = git(&e.dir, &["diff", "--shortstat", &from]).unwrap_or_default();
+            let lines = stat_lines(&stat_raw);
             let untracked = git(&e.dir, &["ls-files", "--others", "--exclude-standard"]).map(|s| s.lines().count()).unwrap_or(0);
-            let st = match state.as_str() { "working" => "trabalhando", "blocked" => "pede aprovacao", "done" => "terminou", "idle" => "parado", "" => "sem agente", s => s };
-            items.push(Item::new(format!("{letter}: {lp_s} · {stat}{} · {st}", if untracked > 0 { format!(" +{untracked} novo(s)") } else { String::new() }),
-                format!("{} · porta {}", e.branch, e.port), "best_pick", vec![json!(i)]));
+            let (secs, tokens, _) = crate::report::usage_in(&log, &e.dir, run.at);
+            let st = match state.as_str() { "working" => "trabalhando", "blocked" => "pede aprovação", "done" => "terminou", "idle" => "parado", "" => "sem agente", s => s };
+            // Ordem: passou > em andamento/sem verificacao > falhou; depois a
+            // menor mudanca (que nao seja vazia), o menor tempo, menos tokens.
+            let rank = match phase.as_str() { "passed" => 0, "failed" | "stopped" => 2, _ => 1 };
+            let empty = lines == 0 && untracked == 0;
+            let key = (rank, empty, lines, secs, tokens);
+            let mut cols = vec![check, if empty { "sem mudança".into() } else { short_stat(&stat_raw) }];
+            if untracked > 0 { cols.push(format!("+{untracked} novo(s)")); }
+            if secs > 0 { cols.push(crate::report::fmt_secs(secs)); }
+            if tokens > 0 { cols.push(format!("{} tokens", crate::report::fmt_tokens(tokens))); }
+            rows.push((key, letter, i, cols.join(" · "), format!("{st} · {} · porta {}", e.branch, e.port)));
         }
-        let title = format!("Melhor de {}: {} (Enter: diff, abrir ou escolher)", run.entries.len(), run.task.chars().take(60).collect::<String>());
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let best = rows.first().map(|r| r.0).filter(|k| k.0 < 2 && !k.1);
+        let items = rows.into_iter().map(|(k, letter, i, label, hint)| {
+            let mark = if Some(k) == best { "★" } else { " " };
+            Item::new(format!("{mark} {letter}: {label}"), hint, "best_pick", vec![json!(i)])
+        }).collect();
+        let check = if run.check.is_empty() { String::new() } else { format!(" · verificação: {}", run.check) };
+        let title = format!("Placar: {}{check} (Enter: diff, abrir ou escolher)", run.task.chars().take(50).collect::<String>());
         self.overlay = Some(Overlay::list(&title, items));
     }
 
@@ -191,6 +213,12 @@ fn find_agent_state(list: &Value, pane: u64) -> String {
         }
     }
     String::new()
+}
+
+/// Linhas mudadas (inseridas + apagadas) de um --shortstat.
+fn stat_lines(s: &str) -> u64 {
+    s.split(',').filter(|p| p.contains("insertion") || p.contains("deletion"))
+        .filter_map(|p| p.split_whitespace().next()?.parse::<u64>().ok()).sum()
 }
 
 /// " 3 files changed, 40 insertions(+), 2 deletions(-)" -> "3 arq +40 −2".
