@@ -38,9 +38,19 @@ pub struct Repo {
     pub git_dir: PathBuf,
 }
 
+/// Arvore vazia do git (existe em todo repositorio).
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Git para as fotos: bytes exatos. Sem atributos (GIT_ATTR_SOURCE = arvore
+/// vazia, git 2.42+) e sem autocrlf, nada e convertido (eol, CRLF) nem passa
+/// por filtro (Git LFS, clean/smudge): voltar devolve o arquivo como estava e
+/// tirar a foto nao roda programa do repositorio.
 fn git_cmd(top: &Path, index: Option<&Path>) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C").arg(top).args(["-c", "core.quotepath=off", "-c", "core.safecrlf=false"]);
+    c.arg("-C").arg(top).args(["-c", "core.quotepath=off", "-c", "core.safecrlf=false", "-c", "core.autocrlf=false", "-c", "core.eol=lf"]);
+    c.env("GIT_ATTR_SOURCE", EMPTY_TREE);
+    // O arquivo global de atributos tambem fica de fora (caminho que nao existe).
+    c.arg("-c").arg(format!("core.attributesFile={}", top.join(".git").join("duck-timeline-sem-atributos").display()));
     if let Some(i) = index { c.env("GIT_INDEX_FILE", i); }
     // commit-tree sem user.name configurado falharia.
     c.env("GIT_AUTHOR_NAME", "Duck").env("GIT_AUTHOR_EMAIL", "duck@localhost")
@@ -197,14 +207,22 @@ impl Repo {
     pub fn restore(&self, session: &str, target: &str, why: &str) -> Result<(usize, usize), String> {
         self.snapshot(session, &[format!("antes de {why}")], json!({"event": "rewind"}), MAX_FILE)?;
         let cur = self.tree_now(MAX_FILE)?;
+        let r = self.write_tree_to_disk(target, &cur)?;
+        self.snapshot(session, &[why.to_string()], json!({"event": "rewind"}), MAX_FILE)?;
+        Ok(r)
+    }
+
+    /// Poe a arvore `target` na pasta, sabendo que hoje ela e `cur`: so mexe
+    /// no que difere, com os bytes exatos. (restaurados, apagados).
+    fn write_tree_to_disk(&self, target: &str, cur: &str) -> Result<(usize, usize), String> {
         // Criados depois do ponto: saem.
         let mut c = self.git();
-        c.args(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", target, &cur]);
+        c.args(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", target, cur]);
         let gone: Vec<String> = run(c)?.split('\0').filter(|p| !p.is_empty()).map(String::from).collect();
         for p in &gone { let _ = std::fs::remove_file(self.top.join(p)); }
         // Mudados ou apagados depois do ponto: voltam como eram.
         let mut c = self.git();
-        c.args(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=DMT", target, &cur]);
+        c.args(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=DMT", target, cur]);
         let back = run(c)?;
         let n = back.split('\0').filter(|p| !p.is_empty()).count();
         if n > 0 {
@@ -219,20 +237,30 @@ impl Repo {
             run_in(c, back.as_bytes())?;
             let _ = std::fs::remove_file(&tmp);
         }
-        self.snapshot(session, &[why.to_string()], json!({"event": "rewind"}), MAX_FILE)?;
         Ok((n, gone.len()))
     }
 
-    /// Desfaz so a mudanca de `from` para `to` no estado atual (patch ao contrario).
+    /// Desfaz so a mudanca de `from` para `to`, mantendo o que veio depois:
+    /// merge de tres vias (base `to`, de um lado o estado atual, do outro
+    /// `from`). Conflito: nada muda.
     pub fn undo(&self, session: &str, from: &str, to: &str, why: &str) -> Result<(), String> {
         self.snapshot(session, &[format!("antes de {why}")], json!({"event": "rewind"}), MAX_FILE)?;
+        let cur = self.rev(&format!("{REF_PREFIX}{session}")).ok_or("sessao sem fotos")?;
         let mut c = self.git();
-        c.args(["diff", "--binary", "--no-renames", from, to]);
-        let patch = run(c)?;
-        if patch.trim().is_empty() { return Ok(()); }
-        let mut c = self.git();
-        c.args(["apply", "-R", "--whitespace=nowarn", "-"]);
-        run_in(c, patch.as_bytes()).map_err(|e| format!("os arquivos mudaram depois desse passo e o desfazer nao encaixa: {e}"))?;
+        c.args(["merge-tree", "--write-tree", "--name-only", &format!("--merge-base={to}"), &cur, from]);
+        let out = c.output().map_err(|e| format!("git: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        match out.status.code() {
+            Some(0) => {}
+            Some(1) => {
+                let files: Vec<&str> = text.lines().skip(1).take_while(|l| !l.is_empty()).collect();
+                return Err(format!("o que veio depois mexeu nos mesmos trechos ({}); nada mudou", files.join(", ")));
+            }
+            _ => return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        }
+        let tree = text.lines().next().unwrap_or("").trim().to_string();
+        let cur_tree = self.rev(&format!("{cur}^{{tree}}")).ok_or("foto sem arvore")?;
+        self.write_tree_to_disk(&tree, &cur_tree)?;
         self.snapshot(session, &[why.to_string()], json!({"event": "rewind"}), MAX_FILE)?;
         Ok(())
     }
@@ -469,6 +497,29 @@ mod tests {
     }
 
     #[test]
+    fn volta_os_bytes_exatos_sem_conversao_nem_filtro() {
+        // eol=crlf e um filtro (como o do Git LFS) no .gitattributes: a foto
+        // nao pode converter nem rodar filtro, e voltar devolve os bytes exatos.
+        let (d, r) = repo_tmp("bytes");
+        std::fs::write(d.join(".gitattributes"), "*.txt text eol=crlf\n*.dat filter=marca\n").unwrap();
+        sh(&d, &["config", "filter.marca.clean", "sh -c 'touch rodou-filtro; cat'"]);
+        snap(&r, "início");
+        std::fs::write(d.join("lf.txt"), "um\ndois\n").unwrap();
+        std::fs::write(d.join("misto.txt"), "a\r\nb\n").unwrap();
+        std::fs::write(d.join("x.dat"), "dados").unwrap();
+        snap(&r, "Write");
+        std::fs::remove_file(d.join("lf.txt")).unwrap();
+        std::fs::write(d.join("misto.txt"), "mudou").unwrap();
+        snap(&r, "Bash(rm)");
+        let s = r.steps("s1");
+        r.restore("s1", &s[1].commit, "voltar ao passo 1").unwrap();
+        assert_eq!(std::fs::read(d.join("lf.txt")).unwrap(), b"um\ndois\n");
+        assert_eq!(std::fs::read(d.join("misto.txt")).unwrap(), b"a\r\nb\n");
+        assert!(!d.join("rodou-filtro").exists(), "o filtro do repositorio nao roda na foto");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn desfaz_so_um_passo_no_meio() {
         let (d, r) = repo_tmp("undo");
         snap(&r, "início");
@@ -480,6 +531,21 @@ mod tests {
         r.undo("s1", &s[0].commit, &s[1].commit, "desfazer o passo 1").unwrap();
         assert!(!d.join("b.txt").exists(), "o passo 1 saiu");
         assert!(d.join("c.txt").exists(), "o passo 2 ficou");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn desfazer_com_conflito_nao_mexe_em_nada() {
+        let (d, r) = repo_tmp("conflito");
+        snap(&r, "início");
+        std::fs::write(d.join("a.txt"), "dois\n").unwrap();
+        snap(&r, "Edit(a.txt)");
+        std::fs::write(d.join("a.txt"), "tres\n").unwrap();
+        snap(&r, "Edit(a.txt) de novo");
+        let s = r.steps("s1");
+        let e = r.undo("s1", &s[0].commit, &s[1].commit, "desfazer o passo 1").unwrap_err();
+        assert!(e.contains("a.txt"), "{e}");
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "tres\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 

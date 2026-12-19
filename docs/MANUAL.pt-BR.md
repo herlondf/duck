@@ -423,13 +423,17 @@ Para usar por MCP no Claude Code: `claude mcp add duck -- D:\Tools\Duck\bin\duck
    - `duck rewind N`: volta a pasta para como estava depois do passo N
      (`0` é o ponto de partida). Antes ele tira uma foto, então voltar também
      se desfaz (a mensagem diz o número).
-   - `duck rewind --undo N`: desfaz só o passo N, mantendo o que veio depois.
+   - `duck rewind --undo N`: desfaz só o passo N, mantendo o que veio depois
+     (merge de três vias; se um passo seguinte mexeu nos mesmos trechos, ele
+     avisa e nada muda).
    - Na janela: `Ctrl+Shift+Y` mostra os passos do agente do pane, e Enter
      num passo abre o diff, "voltar para depois deste passo" e "desfazer só
      este passo" (os dois pedem confirmação).
    - As fotos ficam em refs escondidos do git (`refs/duck/timeline/…`), num
      índice próprio: a sua branch, o `HEAD` e o staging não mudam. Os commits
      que o agente fez continuam; voltar mexe só nos arquivos.
+   - Voltar devolve os bytes exatos: as fotos ignoram `.gitattributes`,
+     `autocrlf` e filtros (Git LFS não roda). Precisa de git 2.42 ou mais novo.
    - Fica de fora o que o `.gitignore` ignora e arquivo não rastreado com mais
      de 32 MB. Só em repositório git e só em pane do Duck. As 30 sessões mais
      recentes de cada repositório ficam guardadas.
