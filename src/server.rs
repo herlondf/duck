@@ -3968,7 +3968,8 @@ fn handle(srv: &Arc<Server>, a: &Value, caller: Caller) -> Result<Value, String>
         }
         "checkpoint-restore" => {
             m.resurrect = false;
-            let cp: Value = serde_json::from_slice(&std::fs::read(proto::state_dir().join("checkpoint.json"))
+            let file = if a["previous"] == true { "checkpoint-anterior.json" } else { "checkpoint.json" };
+            let cp: Value = serde_json::from_slice(&std::fs::read(proto::state_dir().join(file))
                 .map_err(|_| "nenhum checkpoint salvo")?).map_err(|e| e.to_string())?;
             let mut restored = Vec::new();
             for n in cp["workspaces"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
@@ -4483,6 +4484,9 @@ fn autosave_loop(srv: Arc<Server>) {
         if mins == 0 { continue; }
         let m = srv.lock();
         if m.workspaces.is_empty() { continue; }
+        // Checkpoint de antes do reboot ainda oferecido: gravar agora trocaria
+        // a sessao boa pela vazia que acabou de abrir.
+        if m.resurrect { continue; }
         if let Err(e) = checkpoint(&m) { proto::log(&format!("autosave: {e}")); }
     }
 }
@@ -4533,11 +4537,6 @@ fn recover(srv: &Arc<Server>) {
     let hosts = ptyhost::alive();
     let live: Option<Live> = std::fs::read(proto::data_dir().join("live.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let mut m = srv.lock();
-    if hosts.is_empty() {
-        // Nada vivo (reboot ou primeira vez): oferece o ultimo checkpoint.
-        m.resurrect = proto::state_dir().join("checkpoint.json").exists();
-        return;
-    }
     let (cols, rows) = m.size;
     let mut attached = Vec::new();
     for h in &hosts {
@@ -4552,6 +4551,18 @@ fn recover(srv: &Arc<Server>) {
         if let Some(p) = m.panes.get_mut(&h.id) { p.cols = 0; }
         attached.push(h.id);
         m.next = m.next.max(h.id + 1);
+    }
+    if attached.is_empty() {
+        // Nada vivo de verdade (reboot ou primeira vez): oferece o ultimo
+        // checkpoint. Ate a pessoa responder, o autosave nao grava por cima.
+        m.resurrect = proto::state_dir().join("checkpoint.json").exists();
+        // Copia de antes do reboot: um "Agora nao" por engano nao perde a
+        // sessao (Ctrl+Shift+P > "Restaurar a sessao de antes do reboot").
+        if m.resurrect {
+            let _ = std::fs::copy(proto::state_dir().join("checkpoint.json"), proto::state_dir().join("checkpoint-anterior.json"));
+        }
+        proto::log(&format!("nenhum shell vivo de antes{}", if m.resurrect { "; checkpoint oferecido" } else { "" }));
+        return;
     }
     if let Some(l) = &live { m.next = m.next.max(l.next); }
     let mut placed: Vec<Id> = Vec::new();

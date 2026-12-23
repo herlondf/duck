@@ -758,6 +758,14 @@ fn context_tokens(path: &str) -> Option<u64> {
 }
 
 /// `duck doctor`: o que costuma dar errado, numa tela so.
+/// Onde `duck install` poe a entrada de abrir no login.
+fn login_entry() -> Option<std::path::PathBuf> {
+    let home = crate::config::home();
+    if cfg!(target_os = "linux") { return Some(home.join(".config/autostart/duck.desktop")); }
+    if cfg!(target_os = "macos") { return Some(home.join("Library/LaunchAgents/dev.duck.restore.plist")); }
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Startup\duck.cmd"))
+}
+
 pub fn doctor() -> i32 {
     let ok = |b: bool| if b { "ok " } else { "!! " };
     println!("duck {}", env!("CARGO_PKG_VERSION"));
@@ -771,6 +779,12 @@ pub fn doctor() -> i32 {
             println!("    api_scope={} clipboard_write={} shell_integration={}", v["api_scope"], v["clipboard_write"], v["shell_integration"]);
         }
         Err(e) => println!("-- server nao esta rodando ({e}); sobe sozinho ao abrir o Duck"),
+    }
+    // Abrir no login e o que restaura a sessao depois de reiniciar o computador.
+    match login_entry() {
+        Some(p) if p.exists() => println!("ok abre no login e restaura a sessao: {}", p.display()),
+        Some(_) => println!("!! nao abre no login: depois de reiniciar a sessao so volta abrindo o Duck e aceitando a restauracao. Ligar: duck install"),
+        None => {}
     }
     // Hooks do Claude em cada perfil (~/.claude*), com o comando que corrige.
     for dir in claude_profiles() {

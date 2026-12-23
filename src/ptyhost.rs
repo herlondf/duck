@@ -282,13 +282,38 @@ pub fn alive() -> Vec<Reg> {
         let p = e.path();
         if p.extension().is_some_and(|x| x == "json") {
             match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Reg>(&b).ok()) {
-                Some(r) if process_alive(r.pid) => v.push(r),
+                Some(r) if process_alive(r.pid) && is_our_host(r.pid, r.id) => v.push(r),
                 _ => { let _ = std::fs::remove_file(&p); }
             }
         }
     }
     v.sort_by_key(|r| r.id);
     v
+}
+
+/// O pid e mesmo o host deste shell? Depois de um reboot o numero volta a ser
+/// usado por outro programa qualquer, e so "o processo existe" fazia o server
+/// novo achar que o shell antigo estava vivo (e nao oferecer o checkpoint).
+/// O host roda `duck[w] ptyhost <pasta>/pty/<id>-<x>.spec`.
+fn is_our_host(pid: u32, id: u64) -> bool {
+    let args: Option<Vec<String>> = if cfg!(target_os = "linux") {
+        std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+            .map(|b| b.split(|&c| c == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect())
+    } else if cfg!(unix) {
+        std::process::Command::new("ps").args(["-o", "args=", "-p", &pid.to_string()]).output().ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().map(String::from).collect())
+    } else {
+        // Windows: o pipe do host morre com o reboot; o recover ve que nao
+        // conectou e oferece o checkpoint.
+        return true;
+    };
+    args.is_some_and(|a| host_args_match(&a, id))
+}
+
+fn host_args_match(args: &[String], id: u64) -> bool {
+    let Some(i) = args.iter().position(|a| a == "ptyhost") else { return false };
+    args.get(i + 1).and_then(|spec| std::path::Path::new(spec).file_name().map(|f| f.to_string_lossy().to_string()))
+        .is_some_and(|f| f.starts_with(&format!("{id}-")) && f.ends_with(".spec"))
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -310,6 +335,14 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_reconhecido_pelos_argumentos() {
+        let a = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(host_args_match(&a("/home/u/.local/bin/duckw ptyhost /home/u/.local/share/duck/pty/6-a03c.spec"), 6));
+        assert!(!host_args_match(&a("/home/u/.local/bin/duckw ptyhost /home/u/.local/share/duck/pty/16-a03c.spec"), 6));
+        assert!(!host_args_match(&a("/usr/local/bin/notificador"), 6));
+        assert!(!host_args_match(&a("bash -l"), 6));
+    }
     #[cfg(windows)]
     #[test]
     fn windows_quoting() {

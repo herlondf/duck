@@ -1305,7 +1305,7 @@ impl Gui {
                     v["workspaces"].as_array().map(|a| a.len()).unwrap_or(0), v["agents"])),
                 Err(e) => self.flash(&e),
             },
-            "checkpoint_restore" => match self.call(json!({"cmd": "checkpoint-restore"})) {
+            "checkpoint_restore" => match self.call(json!({"cmd": "checkpoint-restore", "previous": s(0) == "anterior"})) {
                 Ok(v) => self.flash(&format!("Restaurado: {}", v["restored"])),
                 Err(e) => self.flash(&e),
             },
@@ -1640,6 +1640,7 @@ impl Gui {
             b("Apagar estado salvo", "delete_state", vec![]),
             b("Checkpoint: salvar tudo (workspaces + sessoes de agente)", "checkpoint", vec![]),
             b("Checkpoint: restaurar", "checkpoint_restore", vec![]),
+            b("Restaurar a sessao de antes do reboot", "checkpoint_restore", vec![json!("anterior")]),
             b("Buscar no scrollback", "search", vec![]),
             b("Filtrar o scrollback (regex)", "filter", vec![]),
             b("Modo copia (teclado)", "copy_mode", vec![]),
