@@ -355,6 +355,9 @@ pub fn random_hex(bytes: usize) -> String {
 
 /// Log do server em %LOCALAPPDATA%\duck\server.log (gira em 1 MB).
 pub fn log(msg: &str) {
+    // Os testes de unidade rodam o server dentro do processo: o log deles nao
+    // vai para o server.log de quem roda o cargo test.
+    if cfg!(test) { return; }
     let p = data_dir().join("server.log");
     if std::fs::metadata(&p).map(|m| m.len() > 1 << 20).unwrap_or(false) {
         let _ = std::fs::rename(&p, data_dir().join("server.log.1"));

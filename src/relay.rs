@@ -18,11 +18,21 @@
 //!   de `--fcm-credentials` (conta de servico do Firebase); 30 por minuto por
 //!   segredo. Responde `{"ok":true,"sent":n}` ou o erro.
 //!
+//! Celulares nao recebem o segredo do relay: cada um tem um token so dele.
+//! O Duck manda ao relay o SHA-256 dos tokens validos (`"tokens"` no
+//! `register` e depois `{"tokens": [...]}` na conexao de controle quando a
+//! lista muda) e o celular disca com `{"dial": chave, "token": T}`. Revogar o
+//! celular tira o token da lista: ele nao chega mais nem ao Duck.
+//!
+//! Quem erra o segredo ou o token muitas vezes (10 em 10 min) fica 15 min
+//! bloqueado por IP (`rate_limited`).
+//!
 //! Registrar a chave de outro so faz as conexoes para ele falharem (sem a
 //! chave privada o handshake nao fecha): o pior caso e negar servico.
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
@@ -52,12 +62,32 @@ fn connect(addr: &str) -> Result<TcpStream, String> {
     TcpStream::connect_timeout(&sa, Duration::from_secs(5)).map_err(|e| format!("relay {addr}: {e}"))
 }
 
+/// SHA-256 em hexa (o relay guarda so isto dos tokens dos celulares).
+pub fn token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Comparacao em tempo constante (segredo e token).
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// Pede ao relay uma conexao com o Duck da chave `key`. Devolve o TCP ja
 /// emendado: o handshake Noise vai por ele.
 pub fn dial(relay: &str, secret: &str, key: &str) -> Result<TcpStream, String> {
+    dial_with(relay, &json!({"dial": key, "secret": secret}))
+}
+
+/// Como o celular disca: com o token dele, sem o segredo do relay.
+pub fn dial_token(relay: &str, token: &str, key: &str) -> Result<TcpStream, String> {
+    dial_with(relay, &json!({"dial": key, "token": token}))
+}
+
+fn dial_with(relay: &str, line: &Value) -> Result<TcpStream, String> {
     let mut s = connect(relay)?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
-    send_line(&mut s, &json!({"dial": key, "secret": secret}))?;
+    send_line(&mut s, line)?;
     let v: Value = serde_json::from_str(&read_line(&mut s)?).map_err(|e| e.to_string())?;
     if v["ok"].as_bool() != Some(true) { return Err(format!("relay: {}", v["error"].as_str().unwrap_or("recusou"))); }
     let _ = s.set_read_timeout(None);
@@ -77,12 +107,16 @@ pub fn push(relay: &str, secret: &str, tokens: &[String], data: &Value) -> Resul
 /// Mantem este Duck registrado no relay e entrega cada conexao que chega
 /// para `handle` (a mesma rotina das conexoes diretas). Volta a conectar
 /// sozinho; `status` guarda o estado para o painel.
-pub fn client_loop(relay: String, secret: String, key: String, status: Arc<Mutex<String>>, handle: Arc<dyn Fn(TcpStream) + Send + Sync>) {
+/// Hashes dos tokens de discagem validos agora (celulares e convites abertos).
+pub type Tokens = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+pub fn client_loop(relay: String, secret: String, key: String, status: Arc<Mutex<String>>, handle: Arc<dyn Fn(TcpStream) + Send + Sync>, tokens: Tokens) {
     let mut wait = Duration::from_secs(2);
     loop {
         let r = (|| -> Result<(), String> {
             let mut s = connect(&relay)?;
-            send_line(&mut s, &json!({"register": key, "secret": secret}))?;
+            let mut sent = tokens();
+            send_line(&mut s, &json!({"register": key, "secret": secret, "tokens": sent}))?;
             let _ = s.set_read_timeout(Some(Duration::from_secs(90)));
             let v: Value = serde_json::from_str(&read_line(&mut s)?).map_err(|e| e.to_string())?;
             if v["ok"].as_bool() != Some(true) { return Err(v["error"].as_str().unwrap_or("recusou").to_string()); }
@@ -90,6 +124,9 @@ pub fn client_loop(relay: String, secret: String, key: String, status: Arc<Mutex
             crate::proto::log(&format!("relay: registrado em {relay}"));
             loop {
                 let v: Value = serde_json::from_str(&read_line(&mut s)?).map_err(|e| e.to_string())?;
+                // A cada linha (batimento a cada 30 s): a lista mudou, manda.
+                let now = tokens();
+                if now != sent { send_line(&mut s, &json!({"tokens": now}))?; sent = now; }
                 let Some(id) = v["incoming"].as_str().map(String::from) else { continue };
                 let (relay, secret, handle) = (relay.clone(), secret.clone(), handle.clone());
                 std::thread::spawn(move || {
@@ -121,6 +158,35 @@ struct Hub {
     waiting: HashMap<String, (TcpStream, Instant)>,
     /// segredo -> pushes do ultimo minuto.
     pushes: HashMap<String, VecDeque<Instant>>,
+    /// chave -> SHA-256 dos tokens de discagem dos celulares dela.
+    tokens: HashMap<String, HashSet<String>>,
+    /// IP -> erros de segredo/token recentes.
+    fails: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+/// Erros de autenticacao por IP: FAILS_MAX dentro de FAILS_WINDOW bloqueiam
+/// aquele IP ate o mais antigo sair da janela (ate 15 min).
+const FAILS_MAX: usize = 10;
+const FAILS_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Ate 256 hashes validos (64 hexas) de uma lista JSON.
+fn parse_tokens(v: &Value) -> HashSet<String> {
+    v.as_array().into_iter().flatten().filter_map(|t| t.as_str())
+        .filter(|t| t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit())).take(256).map(|t| t.to_lowercase()).collect()
+}
+
+impl Hub {
+    fn recent_fails(&mut self, ip: IpAddr, now: Instant) -> usize {
+        let Some(q) = self.fails.get_mut(&ip) else { return 0 };
+        while q.front().is_some_and(|t| now.duration_since(*t) >= FAILS_WINDOW) { q.pop_front(); }
+        q.len()
+    }
+    fn blocked(&mut self, ip: IpAddr, now: Instant) -> bool { self.recent_fails(ip, now) >= FAILS_MAX }
+    fn fail(&mut self, ip: IpAddr, now: Instant) {
+        self.recent_fails(ip, now);
+        let q = self.fails.entry(ip).or_default();
+        if q.len() < FAILS_MAX * 2 { q.push_back(now); }
+    }
 }
 
 /// Pushes por minuto por segredo.
@@ -216,25 +282,42 @@ fn push_in(hub: &Mutex<Hub>, v: &Value, fcm: Option<&crate::fcm::Fcm>) -> Value 
 
 fn relay_conn(hub: Arc<Mutex<Hub>>, mut s: TcpStream, secret: &str, fcm: Option<Arc<crate::fcm::Fcm>>) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
-    let Ok(line) = read_line(&mut s) else { return };
-    let Ok(v) = serde_json::from_str::<Value>(&line) else { let _ = send_line(&mut s, &json!({"ok": false, "error": "json"})); return };
-    if !secret.is_empty() && v["secret"].as_str() != Some(secret) {
-        std::thread::sleep(Duration::from_millis(500));
-        let _ = send_line(&mut s, &json!({"ok": false, "error": "senha do relay errada"}));
+    let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    if hub.lock().unwrap().blocked(ip, Instant::now()) {
+        let _ = send_line(&mut s, &json!({"ok": false, "code": "rate_limited", "error": "muitas tentativas erradas deste endereco: espere ate 15 minutos"}));
         return;
     }
+    let Ok(line) = read_line(&mut s) else { return };
+    let Ok(v) = serde_json::from_str::<Value>(&line) else { let _ = send_line(&mut s, &json!({"ok": false, "error": "json"})); return };
+    let refuse = |s: &mut TcpStream, msg: &str| {
+        hub.lock().unwrap().fail(ip, Instant::now());
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = send_line(s, &json!({"ok": false, "error": msg}));
+    };
+    let secret_ok = secret.is_empty() || v["secret"].as_str().is_some_and(|x| ct_eq(x, secret));
     let hexkey = |x: &str| x.len() == 64 && x.chars().all(|c| c.is_ascii_hexdigit());
     // Discagem aceita o comeco da chave (convite traz 16 hexas), se for unico.
     let prefix = |x: &str| (16..=64).contains(&x.len()) && x.chars().all(|c| c.is_ascii_hexdigit());
+    // Celular: so a discagem, com o token dele no lugar do segredo.
+    if !secret_ok && !(v["dial"].is_string() && v["token"].is_string()) { return refuse(&mut s, "senha do relay errada"); }
     if let Some(k) = v["register"].as_str().filter(|k| hexkey(k)) {
         if send_line(&mut s, &json!({"ok": true})).is_err() { return; }
         let _ = s.set_read_timeout(None);
-        if let Ok(c) = s.try_clone() { hub.lock().unwrap().regs.insert(k.to_lowercase(), c); }
-        // Fica parado ate o Duck fechar; o batimento descobre se morreu.
-        let mut b = [0u8; 64];
-        while matches!(s.read(&mut b), Ok(n) if n > 0) {}
+        let k = k.to_lowercase();
+        {
+            let mut h = hub.lock().unwrap();
+            if let Ok(c) = s.try_clone() { h.regs.insert(k.clone(), c); }
+            h.tokens.insert(k.clone(), parse_tokens(&v["tokens"]));
+        }
+        // Fica ate o Duck fechar (o batimento descobre se morreu), lendo as
+        // atualizacoes da lista de tokens.
+        while let Ok(line) = read_line(&mut s) {
+            if let Ok(u) = serde_json::from_str::<Value>(&line) {
+                if u.get("tokens").is_some() { hub.lock().unwrap().tokens.insert(k.clone(), parse_tokens(&u["tokens"])); }
+            }
+        }
         let mut h = hub.lock().unwrap();
-        if h.regs.get(&k.to_lowercase()).and_then(|r| r.peer_addr().ok()) == s.peer_addr().ok() { h.regs.remove(&k.to_lowercase()); }
+        if h.regs.get(&k).and_then(|r| r.peer_addr().ok()) == s.peer_addr().ok() { h.regs.remove(&k); h.tokens.remove(&k); }
     } else if let Some(want) = v["dial"].as_str().filter(|k| prefix(k)) {
         let id = crate::secure::random_hex(8);
         {
@@ -243,6 +326,11 @@ fn relay_conn(hub: Arc<Mutex<Hub>>, mut s: TcpStream, secret: &str, fcm: Option<
             let found: Vec<String> = h.regs.keys().filter(|k| k.starts_with(&want)).cloned().collect();
             if found.len() > 1 { drop(h); let _ = send_line(&mut s, &json!({"ok": false, "error": "chave ambigua no relay"})); return; }
             let k = found.into_iter().next().unwrap_or(want);
+            if !secret_ok {
+                let t = token_hash(v["token"].as_str().unwrap_or(""));
+                let known = h.tokens.get(&k).is_some_and(|set| set.iter().any(|x| ct_eq(x, &t)));
+                if !known { drop(h); return refuse(&mut s, "token do celular invalido neste relay: pareie de novo"); }
+            }
             let ok = h.regs.get_mut(&k).is_some_and(|c| send_line(c, &json!({"incoming": id})).is_ok());
             if !ok {
                 h.regs.remove(&k);
@@ -307,7 +395,7 @@ mod tests {
         let status = Arc::new(Mutex::new(String::new()));
         {
             let (a, k, st) = (addr.clone(), key.clone(), status.clone());
-            std::thread::spawn(move || client_loop(a, "s3nha".into(), k, st, handle));
+            std::thread::spawn(move || client_loop(a, "s3nha".into(), k, st, handle, Arc::new(|| vec![token_hash("tok-celular")])));
         }
         // Espera registrar.
         for _ in 0..50 { if status.lock().unwrap().starts_with("conectado") { break; } std::thread::sleep(Duration::from_millis(20)); }
@@ -325,5 +413,37 @@ mod tests {
         s.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"pong!");
         assert_eq!(*got.lock().unwrap(), "ping!");
+        // Celular: disca com o token dele, sem o segredo do relay.
+        let mut t = dial_token(&addr, "tok-celular", &key).unwrap();
+        t.write_all(b"cel!!").unwrap();
+        let mut b2 = [0u8; 5];
+        t.read_exact(&mut b2).unwrap();
+        assert_eq!(&b2, b"pong!");
+        assert!(dial_token(&addr, "outro-token", &key).unwrap_err().contains("token"));
+        // Token valido nao serve para registrar nem para push (so discar).
+        let mut s2 = connect(&addr).unwrap();
+        send_line(&mut s2, &json!({"register": "ef".repeat(32), "token": "tok-celular"})).unwrap();
+        assert!(read_line(&mut s2).unwrap().contains("senha"));
+    }
+
+    #[test]
+    fn bloqueia_ip_que_erra_muito() {
+        let mut h = Hub::default();
+        let ip = IpAddr::from([10, 0, 0, 1]);
+        let t0 = Instant::now();
+        for i in 0..FAILS_MAX - 1 { h.fail(ip, t0 + Duration::from_secs(i as u64)); }
+        assert!(!h.blocked(ip, t0 + Duration::from_secs(60)));
+        h.fail(ip, t0 + Duration::from_secs(61));
+        assert!(h.blocked(ip, t0 + Duration::from_secs(62)));
+        assert!(!h.blocked(IpAddr::from([10, 0, 0, 2]), t0 + Duration::from_secs(62)), "outro IP nao");
+        assert!(!h.blocked(ip, t0 + FAILS_WINDOW + Duration::from_secs(62)), "passa sozinho");
+    }
+
+    #[test]
+    fn lista_de_tokens_so_aceita_hash() {
+        let ok = token_hash("x");
+        let set = parse_tokens(&json!([ok, "curto", 12, "zz".repeat(32)]));
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(&ok));
     }
 }

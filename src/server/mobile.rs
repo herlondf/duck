@@ -19,7 +19,45 @@ use std::sync::LazyLock;
 struct Session { key: String, kill: Arc<AtomicBool> }
 
 #[derive(Default)]
-struct State { invites: mb::Invites, sessions: Vec<Session> }
+struct State { invites: mb::Invites, sessions: Vec<Session>, fails: std::collections::VecDeque<Instant>, locked_logged: bool }
+
+/// Tentativas erradas (chave desconhecida, convite invalido) antes do bloqueio,
+/// e a janela. Bloqueado: so celulares ja pareados entram, e os convites
+/// abertos sao cancelados.
+const FAILS_MAX: usize = 20;
+const FAILS_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+impl State {
+    fn recent_fails(&mut self) -> usize {
+        while self.fails.front().is_some_and(|t| t.elapsed() >= FAILS_WINDOW) { self.fails.pop_front(); }
+        if self.fails.is_empty() { self.locked_logged = false; }
+        self.fails.len()
+    }
+    fn locked(&mut self) -> bool { self.recent_fails() >= FAILS_MAX }
+}
+
+/// Hashes dos tokens de discagem que o relay deve aceitar agora.
+pub(super) fn relay_tokens() -> Vec<String> {
+    let st = state();
+    mb::relay_token_hashes(&st.invites, mb::now())
+}
+
+/// Conta uma tentativa errada; na que bloqueia, cancela os convites e avisa.
+fn failed(srv: &Arc<Server>) {
+    let first_lock = {
+        let mut st = state();
+        st.fails.push_back(Instant::now());
+        let lock = st.locked() && !st.locked_logged;
+        if lock { st.locked_logged = true; st.invites = mb::Invites::default(); }
+        lock
+    };
+    if first_lock {
+        proto::log("celular: tentativas erradas demais; pareamento bloqueado por ate 10 min (convites cancelados)");
+        srv.lock().inbox.push(json!({"kind": "mobile", "pane": 0, "title": "Tentativas de conexão de celular bloqueadas",
+            "body": "Muitas tentativas com chave desconhecida ou convite errado. Pareamento bloqueado por até 10 minutos; celulares já pareados continuam entrando.", "color": "blocked"}));
+        srv.notify();
+    }
+}
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 fn state() -> MutexGuard<'static, State> { STATE.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -45,7 +83,8 @@ pub(super) fn cancel_invites() { state().invites = mb::Invites::default(); }
 
 /// Convite novo e o conteudo do QR (`mobile-pair`).
 pub(super) fn invite(srv: &Arc<Server>) -> Result<Value, String> {
-    let (name, listen, relay, secret) = { let m = srv.lock(); (m.cfg.peer_name.clone(), m.cfg.peer_listen.clone(), m.cfg.peer_relay.clone(), m.cfg.peer_relay_secret.clone()) };
+    let (name, listen, relay) = { let m = srv.lock(); (m.cfg.peer_name.clone(), m.cfg.peer_listen.clone(), m.cfg.peer_relay.clone()) };
+    if state().locked() { return Err("pareamento bloqueado por tentativas erradas: espere ate 10 minutos".into()); }
     let mut addrs: Vec<String> = vec![];
     if !listen.is_empty() {
         let port = crate::peer::port_of(&listen);
@@ -57,8 +96,10 @@ pub(super) fn invite(srv: &Arc<Server>) -> Result<Value, String> {
     if addrs.is_empty() && relay.is_empty() { return Err("este computador nao escuta nem usa relay: ligue no painel Computadores".into()); }
     let code = crate::secure::random_hex(8);
     let exp = mb::now() + mb::INVITE_SECS;
-    state().invites.add(&code, exp);
-    let p = mb::Pairing { name, key: crate::secure::my_key(), addrs, relay, relay_secret: secret, invite: code, exp };
+    // Token so deste celular no relay (o segredo do relay nao sai daqui).
+    let token = if relay.is_empty() { String::new() } else { crate::secure::random_hex(16) };
+    state().invites.add(&code, exp, &token);
+    let p = mb::Pairing { name, key: crate::secure::my_key(), addrs, relay, relay_token: token, invite: code, exp };
     Ok(proto::ok(json!({"url": p.url(), "payload": p.to_json(), "minutes": mb::INVITE_SECS / 60, "exp": exp})))
 }
 
@@ -87,11 +128,29 @@ pub(super) fn conn(srv: &Arc<Server>, mut c: crate::secure::Chan, first: Value) 
     let key = c.remote().to_string();
     let id = first["id"].clone();
     let mut pending = Some(first.clone());
+    let known = mb::by_key(&key);
+    // Bloqueado por tentativas erradas: so quem ja e pareado entra.
+    if known.is_none() && state().locked() {
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = c.send_json(&err(&id, "rate_limited", "tentativas erradas demais: espere ate 10 minutos e leia o QR de novo"));
+        return;
+    }
+    // Sem conectar ha 90 dias: o pareamento vence e o celular sai.
+    if let Some(d) = known.filter(|d| d.expired(mb::now())) {
+        let _ = mb::remove(&d.name);
+        proto::log(&format!("celular: {} venceu (90 dias sem conectar) e saiu", d.name));
+        srv.lock().inbox.push(json!({"kind": "mobile", "pane": 0, "title": format!("Celular {} desconectado", d.name),
+            "body": "Passou 90 dias sem conectar: o pareamento venceu. Para usar de novo, pareie pelo QR.", "color": "done"}));
+        srv.notify();
+        let _ = c.send_json(&err(&id, "forbidden", "o pareamento venceu (90 dias sem uso): pareie de novo pelo QR do Duck"));
+        return;
+    }
     if first["op"] == "pair" {
         match pair(srv, &c, &key, &first) {
             Ok(reply) => { if c.send_json(&reply).is_err() { return; } pending = None; }
             Err(e) => {
                 proto::log(&format!("celular: pareamento recusado: {e}"));
+                failed(srv);
                 std::thread::sleep(Duration::from_millis(500));
                 let _ = c.send_json(&err(&id, "forbidden", &e));
                 return;
@@ -100,6 +159,7 @@ pub(super) fn conn(srv: &Arc<Server>, mut c: crate::secure::Chan, first: Value) 
     }
     let Some(dev) = mb::by_key(&key) else {
         proto::log("celular: chave desconhecida");
+        failed(srv);
         std::thread::sleep(Duration::from_millis(500));
         let _ = c.send_json(&err(&id, "forbidden", "celular nao pareado com este Duck: leia o QR de novo"));
         return;
@@ -113,7 +173,9 @@ fn pair(srv: &Arc<Server>, c: &crate::secure::Chan, key: &str, v: &Value) -> Res
     let invite = v["invite"].as_str().unwrap_or("");
     // Chave ja pareada: `pair` e idempotente (o app reconecta sem convite).
     let known = mb::by_key(key).is_some();
-    if !known && !state().invites.take(invite, mb::now()) { return Err("convite invalido, ja usado ou vencido: gere outro QR no Duck".into()); }
+    let invite_token = if known { None } else {
+        Some(state().invites.take(invite, mb::now()).ok_or("convite invalido, ja usado ou vencido: gere outro QR no Duck")?)
+    };
     let all = mb::list();
     let dev = match all.iter().find(|d| d.key == key) {
         // Mesmo celular de novo (app reinstalado com a mesma chave): mantem as permissoes.
@@ -121,7 +183,8 @@ fn pair(srv: &Arc<Server>, c: &crate::secure::Chan, key: &str, v: &Value) -> Res
         None => {
             let taken: Vec<String> = all.iter().map(|d| d.name.clone()).collect();
             let name = mb::free_name(&taken, v["name"].as_str().unwrap_or("celular"));
-            mb::Device { name, key: key.into(), scopes: mb::DEFAULT_SCOPES.iter().map(|s| s.to_string()).collect(), paired_at: mb::now(), ..Default::default() }
+            mb::Device { name, key: key.into(), scopes: mb::DEFAULT_SCOPES.iter().map(|s| s.to_string()).collect(), paired_at: mb::now(),
+                relay_token: invite_token.unwrap_or_default(), ..Default::default() }
         }
     };
     let dev = mb::Device { last_seen: mb::now(), ..dev };
@@ -130,6 +193,8 @@ fn pair(srv: &Arc<Server>, c: &crate::secure::Chan, key: &str, v: &Value) -> Res
     proto::log(&format!("celular: {} {} (numero {confirm})", dev.name, if known { "reconectado" } else { "pareado" }));
     let me = srv.lock().cfg.peer_name.clone();
     let mut r = json!({"ok": true, "scopes": dev.scopes, "confirm": confirm, "name": dev.name, "duck": me});
+    // O app guarda o token dele (vale tambem quando reconecta sem o QR).
+    if !dev.relay_token.is_empty() { r["relay_token"] = json!(dev.relay_token); }
     if !v["id"].is_null() { r["id"] = v["id"].clone(); }
     if known { return Ok(r); }
     {
@@ -348,6 +413,19 @@ type CallErr = (&'static str, String);
 /// Um `call` do celular: permissao, pane privado, comando e mascara.
 fn call(srv: &Arc<Server>, key: &str, cmd: &str, args: &Value) -> Result<Value, CallErr> {
     let dev = mb::by_key(key).ok_or(("forbidden", "celular revogado".to_string()))?;
+    // O proprio celular pede para ser esquecido (vale com qualquer permissao).
+    if cmd == "unpair" {
+        mb::remove(&dev.name).map_err(|e| ("unavailable", e))?;
+        audit_mobile(srv, &json!({"cmd": "unpair", "via": format!("mobile:{}", dev.name)}));
+        proto::log(&format!("celular: {} pediu para ser esquecido", dev.name));
+        srv.lock().inbox.push(json!({"kind": "mobile", "pane": 0, "title": format!("Celular {} desconectado", dev.name),
+            "body": "O próprio celular pediu para esquecer este computador.", "color": "done"}));
+        srv.notify();
+        // Derruba a sessao depois da resposta sair.
+        let k = dev.key.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(1)); kill_sessions(&k); });
+        return Ok(json!({"unpaired": true}));
+    }
     let scope = mb::scope_of(cmd).ok_or(("forbidden", format!("comando nao permitido ao celular: {cmd}")))?;
     if !dev.has(scope) { return Err(("forbidden", format!("sem a permissao {scope}: ligue no painel Celulares do Duck"))); }
     let mut a = if args.is_object() { args.clone() } else { json!({}) };
@@ -379,6 +457,11 @@ fn call(srv: &Arc<Server>, key: &str, cmd: &str, args: &Value) -> Result<Value, 
             return Ok(json!({"push": !t.is_empty()}));
         }
         "spawn" => spawn_args(&mut a).map_err(|e| ("invalid", e))?,
+        "show" => {
+            let r = show(srv, &a)?;
+            audit_mobile(srv, &a);
+            return Ok(r);
+        }
         _ => {}
     }
     let r = handle(srv, &a, Caller(None)).map_err(|e| (code_of(&e), e))?;
@@ -387,6 +470,34 @@ fn call(srv: &Arc<Server>, key: &str, cmd: &str, args: &Value) -> Result<Value, 
     let res = srv.lock().secrets.clone();
     mask(&res, &mut r);
     Ok(r)
+}
+
+/// `show {pane}` ou `show {workspace}`: a janela do Duck no PC passa a mostrar
+/// aquele pane (workspace e aba dele) ou workspace.
+fn show(srv: &Arc<Server>, a: &Value) -> Result<Value, CallErr> {
+    let name = {
+        let mut m = srv.lock();
+        let name = match (arg_id(a, "pane"), arg_str(a, "workspace")) {
+            (Some(id), _) => {
+                if !visible(&m, id) { return Err(("not_found", format!("pane {id} nao existe"))); }
+                let (wi, ti) = locate(&m, id).ok_or(("not_found", "pane sem aba".to_string()))?;
+                let w = &mut m.workspaces[wi];
+                w.active = ti;
+                w.tabs[ti].active = id;
+                w.name.clone()
+            }
+            (None, Some(n)) => {
+                if !m.workspaces.iter().any(|w| w.name == n) { return Err(("not_found", format!("workspace {n} nao existe"))); }
+                n.to_string()
+            }
+            _ => return Err(("invalid", "show: pane ou workspace".into())),
+        };
+        let clients: Vec<String> = m.clients.keys().cloned().collect();
+        for c in clients { view(&mut m, &c, &name); }
+        name
+    };
+    srv.notify();
+    Ok(json!({"workspace": name}))
 }
 
 /// O audit de um pedido que nao passa por `handle`.
@@ -558,8 +669,108 @@ mod tests {
 
     /// Pareamento de ponta a ponta: convite de uso unico, numero de
     /// confirmacao e a sessao respondendo (ping, call, permissao).
+    /// Os testes de pareamento dividem o estado (convites, bloqueio, aparelhos).
+    static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> MutexGuard<'static, ()> { SERIAL.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    fn listen(srv: &Arc<Server>) -> std::net::SocketAddr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let s2 = srv.clone();
+        std::thread::spawn(move || for s in l.incoming().flatten() {
+            let s2 = s2.clone();
+            std::thread::spawn(move || peer_conn(&s2, s, false));
+        });
+        addr
+    }
+
+    fn keypair() -> snow::Keypair { snow::Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().unwrap()).generate_keypair().unwrap() }
+
+    fn chan(addr: std::net::SocketAddr, kp: &snow::Keypair) -> crate::secure::Chan {
+        crate::secure::Chan::connect_with(std::net::TcpStream::connect(addr).unwrap(), &kp.private).unwrap()
+    }
+
+    /// Token proprio no relay, mostrar no PC, esquecer, vencer e bloquear.
+    #[test]
+    fn seguranca_do_celular() {
+        let _g = serial();
+        let srv = testkit::server((80, 24));
+        let ids = testkit::add_panes(&srv, 2);
+        srv.lock().cfg.peer_relay = "relay.exemplo.com:7879".into();
+        srv.lock().cfg.peer_relay_secret = "segredo-do-relay".into();
+        let inv = invite(&srv).unwrap();
+        // O QR leva o token deste celular, nunca o segredo do relay.
+        assert!(!inv["url"].as_str().unwrap().is_empty());
+        assert!(inv["payload"].get("relay_secret").is_none(), "{}", inv["payload"]);
+        let p = mb::Pairing::parse(inv["url"].as_str().unwrap()).unwrap();
+        assert_eq!(p.relay_token.len(), 32);
+        assert!(relay_tokens().contains(&crate::relay::token_hash(&p.relay_token)), "convite aberto ja disca");
+        let addr = listen(&srv);
+        let kp = keypair();
+        let mut c = chan(addr, &kp);
+        let r = c.call(&json!({"op": "pair", "kind": "mobile", "name": "Seguro", "invite": p.invite})).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["relay_token"], p.relay_token.as_str());
+        let name = r["name"].as_str().unwrap().to_string();
+        assert!(relay_tokens().contains(&crate::relay::token_hash(&p.relay_token)), "o celular pareado continua discando");
+        // show: sem a permissao control, nao.
+        let r = c.call(&json!({"id": 1, "op": "call", "cmd": "show", "args": {"workspace": "default"}})).unwrap();
+        assert_eq!(r["error"]["code"], "forbidden", "{r}");
+        let dev = mb::by_name(&name).unwrap();
+        mb::save(&mb::Device { scopes: vec!["view".into(), "control".into()], ..dev }).unwrap();
+        {
+            let mut m = srv.lock();
+            m.clients.insert("gui-1".into(), ClientView { workspace: "outro".into(), focused: true });
+        }
+        let ws = srv.lock().workspaces[0].name.clone();
+        let r = c.call(&json!({"id": 2, "op": "call", "cmd": "show", "args": {"pane": ids[1]}})).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["data"]["workspace"], ws.as_str());
+        assert_eq!(srv.lock().clients["gui-1"].workspace, ws, "a janela foi para o workspace do pane");
+        let r = c.call(&json!({"id": 3, "op": "call", "cmd": "show", "args": {"workspace": "nao-existe"}})).unwrap();
+        assert_eq!(r["error"]["code"], "not_found");
+        // Esquecer: o proprio celular pede; sai da lista e do relay.
+        let r = c.call(&json!({"id": 4, "op": "call", "cmd": "unpair", "args": {}})).unwrap();
+        assert_eq!(r["data"]["unpaired"], true, "{r}");
+        assert!(mb::by_name(&name).is_none());
+        assert!(!relay_tokens().contains(&crate::relay::token_hash(&p.relay_token)), "token saiu do relay");
+        drop(c);
+        // Vencido (90 dias sem conectar): recusa e tira da lista.
+        let kp2 = keypair();
+        let old = mb::now() - 91 * 86_400;
+        mb::save(&mb::Device { name: "velho".into(), key: crate::secure::hex(&kp2.public), scopes: vec!["view".into()],
+            paired_at: old, last_seen: old, relay_token: "t".repeat(32), ..Default::default() }).unwrap();
+        assert!(!relay_tokens().contains(&crate::relay::token_hash(&"t".repeat(32))), "vencido nao disca no relay");
+        let mut c2 = chan(addr, &kp2);
+        let r = c2.call(&json!({"op": "ping"})).unwrap();
+        assert_eq!(r["error"]["code"], "forbidden");
+        assert!(r["error"]["message"].as_str().unwrap().contains("venceu"));
+        assert!(mb::by_name("velho").is_none());
+        // Tentativas erradas demais: bloqueia chaves novas e cancela convites;
+        // quem ja e pareado continua entrando.
+        let kp3 = keypair();
+        mb::save(&mb::Device { name: "bom".into(), key: crate::secure::hex(&kp3.public), scopes: vec!["view".into()], paired_at: mb::now(), ..Default::default() }).unwrap();
+        let inv2 = invite(&srv).unwrap();
+        let p2 = mb::Pairing::parse(inv2["url"].as_str().unwrap()).unwrap();
+        for _ in 0..FAILS_MAX { failed(&srv); }
+        assert!(invite(&srv).unwrap_err().contains("bloqueado"));
+        let mut c3 = chan(addr, &keypair());
+        let r = c3.call(&json!({"op": "pair", "kind": "mobile", "name": "x", "invite": p2.invite})).unwrap();
+        assert_eq!(r["error"]["code"], "rate_limited", "{r}");
+        let mut c4 = chan(addr, &kp3);
+        assert_eq!(c4.call(&json!({"op": "ping"})).unwrap(), json!({"op": "pong"}));
+        assert!(srv.lock().inbox.items.iter().any(|i| i["title"].as_str().unwrap_or("").contains("bloqueadas")));
+        // Limpa para os outros testes.
+        drop(c4);
+        let _ = mb::remove("bom");
+        let mut st = state();
+        st.fails.clear();
+        st.locked_logged = false;
+    }
+
     #[test]
     fn pareia_e_conversa() {
+        let _g = serial();
         let srv = testkit::server((80, 24));
         testkit::add_panes(&srv, 1);
         srv.lock().cfg.peer_relay = "relay.exemplo.com:7879".into();

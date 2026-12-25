@@ -17,8 +17,18 @@ cada comando, com exemplo. No Duck: `src/server/mobile.rs` (sessão, push),
   `Noise_XX_25519_ChaChaPoly_BLAKE2s`, quadros `u16` BE, mensagem da
   aplicação = JSON com o tamanho total (`u32`) no primeiro quadro.
 - Caminhos, na ordem: endereços diretos (rede local, Tailscale) e depois o
-  relay (`{"dial": chave, "secret"}`, ver `relay.rs`). O app guarda a lista e
-  coloca na frente o que funcionou.
+  relay. O app guarda a lista e coloca na frente o que funcionou.
+- **Relay:** o celular disca com o token **dele** (do QR ou da resposta do
+  `pair`): `{"dial": chave, "token": "<relay_token>"}`. O relay só aceita
+  tokens que o Duck registrou (guarda o SHA-256) e só para discar: o celular
+  nunca recebe o segredo do relay. Celular revogado, vencido ou esquecido
+  sai da lista do relay em até 30 s.
+  - Duck antigo (QR com `relay_secret` em vez de `relay_token`): o app disca
+    com `{"dial": chave, "secret": "<relay_secret>"}`.
+  - Erros do relay (resposta `{"ok":false,"error":...}` antes do Noise):
+    token desconhecido (`"token do celular invalido neste relay: pareie de novo"`)
+    e IP bloqueado (`"code":"rate_limited"`: 10 erros em 15 min bloqueiam o IP
+    até 15 min).
 - O Duck identifica o celular pela chave pública do handshake. Chave
   desconhecida e sem convite válido: o Duck responde um erro `forbidden`
   (`"celular nao pareado com este Duck: leia o QR de novo"`) e fecha a conexão.
@@ -31,12 +41,13 @@ cada comando, com exemplo. No Duck: `src/server/mobile.rs` (sessão, push),
   na CLI, que imprime o QR no terminal). O QR é
   `duck://pair/<base64url(JSON)>` (base64url **sem** `=` no fim), com o JSON:
   `{"v":1,"name":"hd-fedora","key":"<hex 32B>","addrs":["192.168.0.10:7878"],
-  "relay":"relay.exemplo.com:7879","relay_secret":"...","invite":"<16 hex>","exp":<unix>}`.
+  "relay":"relay.exemplo.com:7879","relay_token":"<32 hex>","invite":"<16 hex>","exp":<unix>}`.
   O convite vale 10 minutos e serve uma vez só.
   - `addrs`: endereços diretos (`ip:porta`, sem o prefixo `relay:`); pode vir
-    vazio quando o Duck só usa relay.
-  - `relay` só vem com relay configurado; `relay_secret` só quando o relay tem
-    senha. Para discar pelo relay o app usa a chave inteira (`key`).
+    vazio quando o Duck só usa relay (o recomendado: nenhuma porta aberta).
+  - `relay` e `relay_token` só vêm com relay configurado. O token é deste
+    celular (o relay já o aceita enquanto o convite vale). Para discar pelo
+    relay o app usa a chave inteira (`key`).
 - O app conecta, faz o handshake e manda
   `{"op":"pair","kind":"mobile","name":"<aparelho>","invite":"..."}` (pode ter `id`).
 - O Duck aceita e responde `{"ok":true,"scopes":[...],"confirm":"123 456 789"}`.
@@ -47,9 +58,16 @@ cada comando, com exemplo. No Duck: `src/server/mobile.rs` (sessão, push),
   - A resposta traz também `"name"` (o nome que o Duck deu ao aparelho: o
     pedido limpo, minúsculo, e `-2`, `-3`... se já existe) e `"duck"` (o nome
     do computador). Exemplo:
-    `{"ok":true,"scopes":["view","approve","message"],"confirm":"482 019 377","name":"pixel8","duck":"hd-fedora"}`.
+    `{"ok":true,"scopes":["view","approve","message"],"confirm":"482 019 377","name":"pixel8","duck":"hd-fedora","relay_token":"<32 hex>"}`.
+    `relay_token` (com relay): o app guarda no lugar do que veio no QR.
   - Convite errado, usado ou vencido:
     `{"ok":false,"error":{"code":"forbidden","message":"convite invalido, ja usado ou vencido: gere outro QR no Duck"}}`, e fecha.
+  - Tentativas erradas demais (20 em 10 min, chave desconhecida ou convite
+    errado): `{"ok":false,"error":{"code":"rate_limited",...}}`. Os convites
+    abertos são cancelados e só celulares já pareados entram, por até 10 min.
+  - **Pareamento vence:** 90 dias sem conectar e o celular sai do Duck. A
+    próxima conexão recebe `forbidden` com
+    `"o pareamento venceu (90 dias sem uso): pareie de novo pelo QR do Duck"`.
   - **A mesma conexão continua como sessão** (seção 3): não precisa reconectar.
   - O mesmo celular (mesma chave) pareando de novo mantém nome e permissões.
   - **`pair` é idempotente**: com a chave já pareada, `pair` como primeira
@@ -110,7 +128,8 @@ sai com os segredos mascarados.
 | `view` | ★`approvals` (pedidos pendentes, mesmo item do evento `approvals`), `agents` (todos os workspaces, com computador, conta, estado, passo, contexto, fila), `list`, `read` (tela + histórico recente), `last-output`, `blocks`, `block-output`, `why`, `queue-ls`, `inbox`, `inbox-read`, `loops`, `changes` (arquivos mexidos + diff), ★`timeline` (linha do tempo da sessão do agente), ★`usage` (uso do Claude por conta), ★`system` (CPU, RAM, versão), ★`routines` (lista + último resultado), ★`recent-dirs` (pastas recentes/zoxide), ★`file-get` (baixar arquivo de um pane, até 20 MB) |
 | `approve` | `approve` (pedidos do Duck), ★`agent-answer` `{pane, yes}` (só com o agente em `blocked`: manda `1` ou Esc) |
 | `message` | `queue`, `queue-rm`, `queue-up`, `queue-now`, ★`translate` `{text, pane}` (o motor do Tradutor, pela CLI do agente do pane) |
-| `control` | `spawn` (agente numa pasta, com tarefa inicial, worktree opcional), ★`interrupt` `{pane, key: "esc"\|"ctrl-c"}`, ★`resume` (sessões do Claude para retomar), `loop-start`, `loop-stop`, ★`routine-run`, ★`file-put` (arquivo/foto na pasta do pane, até 20 MB, nome saneado), `close` |
+| `control` | `spawn` (agente numa pasta, com tarefa inicial, worktree opcional), ★`interrupt` `{pane, key: "esc"\|"ctrl-c"}`, ★`resume` (sessões do Claude para retomar), `loop-start`, `loop-stop`, ★`routine-run`, ★`file-put` (arquivo/foto na pasta do pane, até 20 MB, nome saneado), `close`, ★`show` `{pane}` ou `{workspace}` (a janela do Duck no PC passa a mostrar aquele pane ou workspace; responde `{"workspace": nome}`) |
+| (qualquer) | ★`unpair` `{}`: o celular pede para ser esquecido. O Duck apaga a chave, tira o token do relay, responde `{"unpaired": true}` e fecha a sessão |
 | `keyboard` | `send`, `paste` em qualquer pane não privado (shell incluído) |
 
 Regras do lado do Duck:
@@ -161,9 +180,17 @@ Regras do lado do Duck:
 
 - Biometria ou PIN para abrir o app e para `approve`, `control` e `keyboard`.
 - A chave privada do celular fica no secure storage (Keystore).
-- Revogar no Duck derruba as sessões abertas daquele celular.
-- O relay não lê nada: o Noise vai de ponta a ponta. O segredo do relay só
-  autoriza discar e mandar push.
+- Revogar no Duck derruba as sessões abertas daquele celular e tira o token
+  dele do relay. O app também pode pedir para ser esquecido (`unpair`).
+- **Nenhuma porta aberta no computador é o recomendado:** o Duck sai até o
+  relay (ou fala pelo Tailscale) e o celular também; a escuta direta
+  (`peer.listen`) é opcional e serve à rede local.
+- O relay não lê nada: o Noise vai de ponta a ponta. O celular só tem um
+  token de discagem dele; o segredo do relay (registrar, aceitar, push) fica
+  no Duck.
+- Limites: 20 tentativas erradas em 10 min bloqueiam pareamento novo no
+  Duck; 10 erros de senha/token em 15 min bloqueiam o IP no relay.
+- Pareamento vence em 90 dias sem conectar.
 - Um celular lento não segura o Duck: a escrita para ele tem limite de 20 s
   (passou, a sessão cai) e nunca acontece com o estado do server travado.
 

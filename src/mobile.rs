@@ -22,7 +22,7 @@ pub const SCOPE_CMDS: [(&str, &[&str]); 5] = [
         "timeline", "usage", "system", "routines", "recent-dirs", "file-get", "push-token"]),
     ("approve", &["approve", "agent-answer"]),
     ("message", &["queue", "queue-rm", "queue-up", "queue-now", "translate"]),
-    ("control", &["spawn", "interrupt", "resume", "loop-start", "loop-stop", "routine-run", "file-put", "close"]),
+    ("control", &["spawn", "interrupt", "resume", "loop-start", "loop-stop", "routine-run", "file-put", "close", "show"]),
     ("keyboard", &["send", "paste"]),
 ];
 
@@ -41,6 +41,8 @@ pub const MAX_FILE: usize = 20 << 20;
 pub const INVITE_SECS: u64 = 10 * 60;
 /// Sessao sem nada do celular por este tempo: o Duck fecha.
 pub const IDLE_SECS: u64 = 5 * 60;
+/// Celular sem conectar por este tempo: o pareamento vence (pareie de novo).
+pub const EXPIRE_SECS: u64 = 90 * 86_400;
 
 pub fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
@@ -56,10 +58,17 @@ pub struct Device {
     pub token: String,
     pub last_seen: u64,
     pub paired_at: u64,
+    /// Token de discagem no relay, so deste celular (o relay guarda o hash).
+    pub relay_token: String,
 }
 
 impl Device {
     pub fn has(&self, scope: &str) -> bool { self.scopes.iter().any(|s| s == scope) }
+    /// Sem conectar ha mais de EXPIRE_SECS (conta do pareamento se nunca conectou).
+    pub fn expired(&self, now: u64) -> bool {
+        let base = self.last_seen.max(self.paired_at);
+        base > 0 && now > base + EXPIRE_SECS
+    }
     pub fn to_json(&self) -> Value {
         json!({"name": self.name, "scopes": self.scopes, "last_seen": self.last_seen, "paired_at": self.paired_at, "push": !self.token.is_empty(), "key": crate::secure::short(&self.key)})
     }
@@ -113,7 +122,8 @@ pub fn list() -> Vec<Device> {
         let s: Value = serde_json::from_str(&secret_get(&secret_name(&name))?).ok()?;
         let key = s["key"].as_str().filter(|k| k.len() == 64)?.to_string();
         let scopes = s["scopes"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).filter(|x| SCOPES.contains(x)).map(String::from).collect();
-        Some(Device { name, key, scopes, token: s["token"].as_str().unwrap_or("").to_string(), last_seen, paired_at })
+        Some(Device { name, key, scopes, token: s["token"].as_str().unwrap_or("").to_string(), last_seen, paired_at,
+            relay_token: s["relay_token"].as_str().unwrap_or("").to_string() })
     }).collect()
 }
 
@@ -124,7 +134,7 @@ pub fn by_name(name: &str) -> Option<Device> { list().into_iter().find(|d| d.nam
 pub fn save(d: &Device) -> Result<(), String> {
     let mut scopes: Vec<&str> = SCOPES.iter().copied().filter(|s| d.has(s)).collect();
     scopes.dedup();
-    secret_set(&secret_name(&d.name), &json!({"key": d.key, "scopes": scopes, "token": d.token}).to_string())?;
+    secret_set(&secret_name(&d.name), &json!({"key": d.key, "scopes": scopes, "token": d.token, "relay_token": d.relay_token}).to_string())?;
     let mut idx = read_index();
     match idx.iter_mut().find(|x| x.0 == d.name) {
         Some(x) => { x.1 = d.last_seen; x.2 = d.paired_at; }
@@ -170,17 +180,31 @@ pub fn apply_scopes(cur: &[String], changes: &[String]) -> Result<Vec<String>, S
 
 // ---------------------------------------------------------------- convites
 
-/// Convites do QR: codigo -> vale ate (unix). Uso unico.
+/// Convites do QR: codigo -> (vale ate, token do relay do celular que vier).
+/// Uso unico.
 #[derive(Default)]
-pub struct Invites(HashMap<String, u64>);
+pub struct Invites(HashMap<String, (u64, String)>);
 
 impl Invites {
-    pub fn add(&mut self, code: &str, exp: u64) { self.0.retain(|_, e| *e > now()); self.0.insert(code.to_lowercase(), exp); }
-    /// Gasta o convite: true se existia e nao venceu em `at`.
-    pub fn take(&mut self, code: &str, at: u64) -> bool {
+    pub fn add(&mut self, code: &str, exp: u64, token: &str) { self.0.retain(|_, e| e.0 > now()); self.0.insert(code.to_lowercase(), (exp, token.into())); }
+    /// Gasta o convite: o token dele se existia e nao venceu em `at`.
+    pub fn take(&mut self, code: &str, at: u64) -> Option<String> {
         let code = code.trim().to_lowercase();
-        !code.is_empty() && self.0.remove(&code).is_some_and(|e| at < e)
+        if code.is_empty() { return None; }
+        self.0.remove(&code).filter(|e| at < e.0).map(|e| e.1)
     }
+    /// Tokens dos convites que ainda valem (o celular disca antes de parear).
+    pub fn tokens(&self, at: u64) -> Vec<String> { self.0.values().filter(|e| at < e.0 && !e.1.is_empty()).map(|e| e.1.clone()).collect() }
+}
+
+/// SHA-256 dos tokens de relay validos agora: celulares (nao vencidos) e
+/// convites abertos. E o que o relay aceita na discagem do celular.
+pub fn relay_token_hashes(invites: &Invites, at: u64) -> Vec<String> {
+    let mut v: Vec<String> = list().into_iter().filter(|d| !d.relay_token.is_empty() && !d.expired(at)).map(|d| d.relay_token)
+        .chain(invites.tokens(at)).map(|t| crate::relay::token_hash(&t)).collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 // ---------------------------------------------------------------- QR
@@ -192,7 +216,8 @@ pub struct Pairing {
     pub key: String,
     pub addrs: Vec<String>,
     pub relay: String,
-    pub relay_secret: String,
+    /// Token de discagem deste celular no relay (nunca o segredo do relay).
+    pub relay_token: String,
     pub invite: String,
     pub exp: u64,
 }
@@ -202,7 +227,7 @@ impl Pairing {
         let mut v = json!({"v": 1, "name": self.name, "key": self.key, "addrs": self.addrs, "invite": self.invite, "exp": self.exp});
         if !self.relay.is_empty() {
             v["relay"] = json!(self.relay);
-            if !self.relay_secret.is_empty() { v["relay_secret"] = json!(self.relay_secret); }
+            if !self.relay_token.is_empty() { v["relay_token"] = json!(self.relay_token); }
         }
         v
     }
@@ -217,7 +242,7 @@ impl Pairing {
         if v["v"].as_u64() != Some(1) { return Err("versao do QR desconhecida".into()); }
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
         Ok(Pairing {
-            name: s("name"), key: s("key"), relay: s("relay"), relay_secret: s("relay_secret"), invite: s("invite"),
+            name: s("name"), key: s("key"), relay: s("relay"), relay_token: s("relay_token"), invite: s("invite"),
             addrs: v["addrs"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
             exp: v["exp"].as_u64().unwrap_or(0),
         })
@@ -283,30 +308,45 @@ mod tests {
     fn convite_vence_e_vale_uma_vez() {
         let mut i = Invites::default();
         let t = now();
-        i.add("ABCD", t + 600);
-        assert!(!i.take("zzzz", t));
-        assert!(i.take("abcd", t + 10));
-        assert!(!i.take("abcd", t + 10), "uso unico");
-        i.add("ee", t + 600);
-        assert!(!i.take("ee", t + 600), "vencido");
-        assert!(!i.take("ee", t), "vencido tambem sai");
-        assert!(!i.take("", t));
+        i.add("ABCD", t + 600, "tok1");
+        assert_eq!(i.tokens(t), vec!["tok1".to_string()]);
+        assert!(i.take("zzzz", t).is_none());
+        assert_eq!(i.take("abcd", t + 10).as_deref(), Some("tok1"));
+        assert!(i.take("abcd", t + 10).is_none(), "uso unico");
+        assert!(i.tokens(t).is_empty(), "token do convite gasto sai do relay");
+        i.add("ee", t + 600, "tok2");
+        assert!(i.take("ee", t + 600).is_none(), "vencido");
+        assert!(i.take("ee", t).is_none(), "vencido tambem sai");
+        assert!(i.take("", t).is_none());
+        assert!(i.tokens(t + 601).is_empty());
+    }
+
+    #[test]
+    fn pareamento_vence_sem_uso() {
+        let t = 2_000_000_000;
+        let d = Device { paired_at: t - 100 * 86_400, last_seen: t - 10 * 86_400, ..Default::default() };
+        assert!(!d.expired(t), "usou ha 10 dias");
+        assert!(Device { last_seen: t - 91 * 86_400, paired_at: t - 200 * 86_400, ..Default::default() }.expired(t));
+        assert!(Device { paired_at: t - 91 * 86_400, ..Default::default() }.expired(t), "pareou e nunca conectou");
+        assert!(!Device::default().expired(t), "sem datas nao vence (aparelho antigo)");
     }
 
     #[test]
     fn qr_ida_e_volta() {
         let p = Pairing { name: "hd-fedora".into(), key: "ab".repeat(32), addrs: vec!["192.168.0.10:7878".into(), "100.64.0.2:7878".into()],
-            relay: "relay.exemplo.com:7879".into(), relay_secret: "s3nha/+=".into(), invite: "0123456789abcdef".into(), exp: 1_800_000_000 };
+            relay: "relay.exemplo.com:7879".into(), relay_token: "a1b2".repeat(8), invite: "0123456789abcdef".into(), exp: 1_800_000_000 };
         let url = p.url();
         assert!(url.starts_with("duck://pair/") && !url.contains('=') && !url.contains('+') && url.matches('/').count() == 3);
         assert_eq!(Pairing::parse(&url).unwrap(), p);
         let v = p.to_json();
         assert_eq!(v["v"], 1);
-        assert_eq!(v["relay_secret"], "s3nha/+=");
-        // Sem relay: nem relay nem segredo no QR.
+        assert_eq!(v["relay_token"], "a1b2".repeat(8));
+        // O segredo do relay nunca vai no QR (so o token deste celular).
+        assert!(v.get("relay_secret").is_none());
+        // Sem relay: nem relay nem token no QR.
         let q = Pairing { relay: String::new(), ..p.clone() };
-        assert!(q.to_json().get("relay").is_none() && q.to_json().get("relay_secret").is_none());
-        assert_eq!(Pairing::parse(&q.url()).unwrap(), Pairing { relay_secret: String::new(), ..q });
+        assert!(q.to_json().get("relay").is_none() && q.to_json().get("relay_token").is_none());
+        assert_eq!(Pairing::parse(&q.url()).unwrap(), Pairing { relay_token: String::new(), ..q });
         assert!(Pairing::parse("duck:x@1.2.3.4").is_err());
         let txt = qr_text(&url).unwrap();
         let (w, _) = qr_modules(&url).unwrap();

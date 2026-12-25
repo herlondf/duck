@@ -4853,7 +4853,7 @@ pub fn run() {
         let s = srv.clone();
         let handle: Arc<dyn Fn(std::net::TcpStream) + Send + Sync> = Arc::new(move |c| peer_conn(&s, c, true));
         let key = crate::secure::my_key();
-        std::thread::spawn(move || crate::relay::client_loop(relay, relay_secret, key, relay_status, handle));
+        std::thread::spawn(move || crate::relay::client_loop(relay, relay_secret, key, relay_status, handle, Arc::new(mobile::relay_tokens)));
     }
     { let s = srv.clone(); std::thread::spawn(move || pair_poll_loop(s)); }
     { let s = srv.clone(); std::thread::spawn(move || mobile::push_loop(s)); }
