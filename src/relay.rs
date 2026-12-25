@@ -326,6 +326,12 @@ fn relay_conn(hub: Arc<Mutex<Hub>>, mut s: TcpStream, secret: &str, fcm: Option<
             let found: Vec<String> = h.regs.keys().filter(|k| k.starts_with(&want)).cloned().collect();
             if found.len() > 1 { drop(h); let _ = send_line(&mut s, &json!({"ok": false, "error": "chave ambigua no relay"})); return; }
             let k = found.into_iter().next().unwrap_or(want);
+            // Duck desligado: nao e erro do celular (nao conta para o bloqueio).
+            if !h.regs.contains_key(&k) {
+                drop(h);
+                let _ = send_line(&mut s, &json!({"ok": false, "error": "o outro Duck nao esta conectado a este relay"}));
+                return;
+            }
             if !secret_ok {
                 let t = token_hash(v["token"].as_str().unwrap_or(""));
                 let known = h.tokens.get(&k).is_some_and(|set| set.iter().any(|x| ct_eq(x, &t)));
@@ -420,6 +426,11 @@ mod tests {
         t.read_exact(&mut b2).unwrap();
         assert_eq!(&b2, b"pong!");
         assert!(dial_token(&addr, "outro-token", &key).unwrap_err().contains("token"));
+        // Duck desligado: avisa que nao esta conectado, sem contar erro do IP.
+        for _ in 0..FAILS_MAX + 2 {
+            assert!(dial_token(&addr, "tok-celular", &"cd".repeat(32)).unwrap_err().contains("nao esta conectado"));
+        }
+        assert!(dial_token(&addr, "tok-celular", &key).is_ok(), "nao bloqueou o IP");
         // Token valido nao serve para registrar nem para push (so discar).
         let mut s2 = connect(&addr).unwrap();
         send_line(&mut s2, &json!({"register": "ef".repeat(32), "token": "tok-celular"})).unwrap();
